@@ -72,6 +72,8 @@ class AppSettings(BaseModel):
     pairing_on_demand: bool = True
     use_mdns_url: bool = False
     global_hotkeys: bool = True
+    tray_notifications: bool = True
+    auto_zip_multi_files: bool = True
 
 
 class SettingsStore:

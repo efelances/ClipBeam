@@ -56,7 +56,9 @@
         <span id="dropSub" class="hint"></span>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
           <button id="chooseFilesBtn" class="btn btn-primary btn-sm" type="button" data-i18n="choose_files"></button>
+          <button id="chooseFolderBtn" class="btn btn-sm" type="button" data-i18n="choose_folder_zip"></button>
           <button id="screenshotBtn" class="btn btn-sm" type="button" data-i18n="send_screenshot"></button>
+          <button id="snipBtn" class="btn btn-sm" type="button" data-i18n="snip_region"></button>
         </div>
         <input id="desktopFileInput" type="file" multiple class="hidden">
       </div>
@@ -138,6 +140,10 @@
           <input id="autoOpenLinksCheck" type="checkbox">
           <span data-i18n="auto_open_links_label"></span>
         </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="autoZipMultiCheck" type="checkbox">
+          <span data-i18n="auto_zip_multi_label"></span>
+        </label>
         <div class="field">
           <label for="uploadLimitInput" data-i18n="upload_limit_label"></label>
           <input id="uploadLimitInput" class="input" type="number" min="10" max="2000">
@@ -213,6 +219,10 @@
         <label class="row" style="justify-content:flex-start;cursor:pointer">
           <input id="hotkeysCheck" type="checkbox">
           <span data-i18n="hotkeys_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="trayNotificationsCheck" type="checkbox">
+          <span data-i18n="tray_notifications_label"></span>
         </label>
         <div class="field">
           <label data-i18n="firewall_status_label"></label>

@@ -10,6 +10,7 @@ from ctypes import wintypes
 from typing import Callable
 
 DEFAULT_CONTEXT_SHELL_KEY = r"Software\Classes\*\shell\ClipBeamSend"
+DEFAULT_DIR_CONTEXT_SHELL_KEY = r"Software\Classes\Directory\shell\ClipBeamSend"
 DEFAULT_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULT_RUN_VALUE = "ClipBeam"
 
@@ -42,20 +43,27 @@ def set_context_menu_enabled(
         return False
     import winreg
 
+    target_keys = [shell_key]
+    if shell_key == DEFAULT_CONTEXT_SHELL_KEY:
+        target_keys.append(DEFAULT_DIR_CONTEXT_SHELL_KEY)
+
     if not enabled:
-        for sub in (f"{shell_key}\\command", shell_key):
-            try:
-                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
-            except OSError:
-                pass
+        for base_key in target_keys:
+            for sub in (f"{base_key}\\command", base_key):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
+                except OSError:
+                    pass
         return True
 
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, shell_key) as key:
-        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, _sanitize_reg_label(label))
-        if icon_path:
-            winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, icon_path)
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, f"{shell_key}\\command") as cmd_key:
-        winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, f'{target_cmd} --send "%1"')
+    clean_label = _sanitize_reg_label(label)
+    for base_key in target_keys:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base_key) as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, clean_label)
+            if icon_path:
+                winreg.SetValueEx(key, "Icon", 0, winreg.REG_SZ, icon_path)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, f"{base_key}\\command") as cmd_key:
+            winreg.SetValueEx(cmd_key, "", 0, winreg.REG_SZ, f'{target_cmd} --send "%1"')
     return True
 
 

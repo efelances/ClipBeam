@@ -282,12 +282,26 @@ def run_desktop(
         else:
             mgr.stop()
 
+    def on_tray_notify(title: str, message: str) -> None:
+        def _send() -> None:
+            icon = tray_icon_holder.get("icon")
+            if icon is None or quitting["value"]:
+                return
+            try:
+                icon.notify(message, title)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_send, name="ClipBeamTrayNotify", daemon=True)
+        t.start()
+
     state = ClipBeamState(
         data_dir=data_dir,
         port=port,
         on_pause_changed=on_pause_changed,
         on_focus_window=show_window,
         on_settings_updated=on_settings_updated,
+        on_tray_notify=on_tray_notify,
         app_command=app_cmd,
         app_icon_path=app_icon,
     )
@@ -332,6 +346,12 @@ def run_desktop(
     def take_screenshot(_icon=None, _item=None) -> None:
         try:
             state.capture_and_stage_screenshot()
+        except Exception:
+            pass
+
+    def snip_region(_icon=None, _item=None) -> None:
+        try:
+            state.launch_region_snip()
         except Exception:
             pass
 
@@ -388,6 +408,7 @@ def run_desktop(
             toggle_pause,
         ),
         pystray.MenuItem("Ekran Görüntüsü Gönder", take_screenshot),
+        pystray.MenuItem("Bölge Kırp → Gönder", snip_region),
         pystray.MenuItem("QR Kodu Göster", show_qr),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Çıkış", quit_app),

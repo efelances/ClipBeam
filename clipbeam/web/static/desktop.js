@@ -146,6 +146,23 @@
     $("dropSub").textContent = t("drop_sub", { mb: mb });
   }
 
+  let dropFeedbackTimer = null;
+  function showDropFeedback(err) {
+    const code = (err && err.message) || "";
+    const msg =
+      code === "EMPTY_BUNDLE"
+        ? t("err_empty_bundle")
+        : code === "DOWNLOAD_TOO_LARGE"
+        ? t("err_too_large")
+        : t("err_generic");
+    $("dropSub").textContent = msg;
+    if (dropFeedbackTimer) clearTimeout(dropFeedbackTimer);
+    dropFeedbackTimer = setTimeout(() => {
+      dropFeedbackTimer = null;
+      renderDropSub();
+    }, 3500);
+  }
+
   function renderQr() {
     const qr = stateData && stateData.qr;
     const qrBody = $("qrBody");
@@ -449,6 +466,7 @@
     $("convertHeicCheck").checked = !!s.convert_heic_to_jpg;
     $("keepHeicCheck").checked = !!s.keep_heic_original;
     $("autoOpenLinksCheck").checked = !!s.auto_open_links;
+    $("autoZipMultiCheck").checked = s.auto_zip_multi_files !== false;
     $("uploadLimitInput").value = s.max_upload_mb;
     $("downloadLimitInput").value = s.max_download_mb;
     $("secretGuardCheck").checked = !!s.smart_secret_guard;
@@ -459,6 +477,7 @@
     $("rememberCheck").checked = !!s.remember_devices;
     $("useMdnsCheck").checked = !!s.use_mdns_url;
     $("hotkeysCheck").checked = !!s.global_hotkeys;
+    $("trayNotificationsCheck").checked = s.tray_notifications !== false;
     $("settingsStatus").textContent = "";
     renderDevices();
     renderAuditLog();
@@ -640,20 +659,47 @@
       if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_files) {
         const paths = await window.pywebview.api.pick_files();
         if (paths && paths.length) {
-          await apiFetch("/api/desktop/files/stage", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ paths: paths }),
-          });
+          try {
+            await apiFetch("/api/desktop/files/stage", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ paths: paths }),
+            });
+          } catch (err) {
+            showDropFeedback(err);
+          }
         }
       } else {
         $("desktopFileInput").click();
       }
     });
 
+    $("chooseFolderBtn").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder) {
+        const folder = await window.pywebview.api.pick_folder();
+        if (folder) {
+          try {
+            await apiFetch("/api/desktop/files/stage", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ paths: [folder], as_zip: true }),
+            });
+          } catch (err) {
+            showDropFeedback(err);
+          }
+        }
+      }
+    });
+
     $("screenshotBtn").addEventListener("click", async (e) => {
       e.stopPropagation();
       await apiFetch("/api/desktop/screenshot", { method: "POST" });
+    });
+
+    $("snipBtn").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await apiFetch("/api/desktop/snip", { method: "POST" });
     });
 
     $("dropZone").addEventListener("click", () => $("chooseFilesBtn").click());
@@ -726,6 +772,7 @@
         convert_heic_to_jpg: $("convertHeicCheck").checked,
         keep_heic_original: $("keepHeicCheck").checked,
         auto_open_links: $("autoOpenLinksCheck").checked,
+        auto_zip_multi_files: $("autoZipMultiCheck").checked,
         max_upload_mb: Number($("uploadLimitInput").value),
         max_download_mb: Number($("downloadLimitInput").value),
         smart_secret_guard: $("secretGuardCheck").checked,
@@ -736,6 +783,7 @@
         remember_devices: $("rememberCheck").checked,
         use_mdns_url: $("useMdnsCheck").checked,
         global_hotkeys: $("hotkeysCheck").checked,
+        tray_notifications: $("trayNotificationsCheck").checked,
       };
       const resSave = await apiFetch("/api/desktop/settings", {
         method: "PATCH",

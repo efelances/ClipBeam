@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import locale
 import mimetypes
 import os
 import secrets
@@ -96,6 +97,8 @@ class PauseRequest(BaseModel):
 
 class StagePathsRequest(BaseModel):
     paths: list[str]
+    as_zip: bool = False
+    bundle_name: str | None = None
 
 
 class SystemIntegrationRequest(BaseModel):
@@ -126,6 +129,63 @@ class SettingsPatchRequest(BaseModel):
     pairing_on_demand: bool | None = None
     use_mdns_url: bool | None = None
     global_hotkeys: bool | None = None
+    tray_notifications: bool | None = None
+    auto_zip_multi_files: bool | None = None
+
+
+def _resolve_tray_lang(lang_setting: str) -> str:
+    if lang_setting in ("en", "tr", "de", "es"):
+        return lang_setting
+    try:
+        loc = (locale.getlocale()[0] or "").lower()
+    except Exception:
+        loc = ""
+    if loc.startswith("tr") or "turkish" in loc:
+        return "tr"
+    if loc.startswith("de") or "german" in loc:
+        return "de"
+    if loc.startswith("es") or "spanish" in loc:
+        return "es"
+    return "en"
+
+
+def _format_tray_arrival(
+    lang_setting: str,
+    device_name: str,
+    filename: str,
+    copied_to_pc: bool,
+) -> tuple[str, str]:
+    """Build privacy-safe Windows tray notification text without exposing clipboard contents."""
+    lang = _resolve_tray_lang(lang_setting)
+    safe_device = (device_name or "Phone").strip()[:32]
+    safe_name = sanitize_filename(filename or "file")
+    if lang == "tr":
+        msg = (
+            f"{safe_name} kaydedildi ve Ctrl+V panosuna kopyalandı."
+            if copied_to_pc
+            else f"{safe_name} klasöre kaydedildi."
+        )
+        return (f"ClipBeam · {safe_device}", msg)
+    if lang == "de":
+        msg = (
+            f"{safe_name} gespeichert & für Strg+V kopiert."
+            if copied_to_pc
+            else f"{safe_name} im Ordner gespeichert."
+        )
+        return (f"ClipBeam · {safe_device}", msg)
+    if lang == "es":
+        msg = (
+            f"{safe_name} guardado y copiado para Ctrl+V."
+            if copied_to_pc
+            else f"{safe_name} guardado en la carpeta."
+        )
+        return (f"ClipBeam · {safe_device}", msg)
+    msg = (
+        f"{safe_name} saved & copied for Ctrl+V."
+        if copied_to_pc
+        else f"{safe_name} saved to folder."
+    )
+    return (f"ClipBeam · {safe_device}", msg)
 
 
 class ClipBeamState:
@@ -142,6 +202,8 @@ class ClipBeamState:
         on_request_show_qr: Callable[[], None] | None = None,
         on_focus_window: Callable[[], None] | None = None,
         on_settings_updated: Callable[[AppSettings], None] | None = None,
+        on_tray_notify: Callable[[str, str], None] | None = None,
+        on_region_snip: Callable[[], bool] | None = None,
         app_command: str | None = None,
         app_icon_path: str | None = None,
     ) -> None:
@@ -175,6 +237,8 @@ class ClipBeamState:
         self.on_request_show_qr = on_request_show_qr
         self.on_focus_window = on_focus_window
         self.on_settings_updated = on_settings_updated
+        self.on_tray_notify = on_tray_notify
+        self.on_region_snip = on_region_snip
         self.app_command = app_command or f'"{sys.executable}"'
         self.app_icon_path = app_icon_path or ""
 
@@ -247,6 +311,27 @@ class ClipBeamState:
             size=staged.size,
             mime=staged.mime,
         )
+
+    def notify_tray(self, title: str, message: str) -> None:
+        """Emit an optional Windows tray notification if enabled."""
+        if not self.settings.tray_notifications or self.on_tray_notify is None:
+            return
+        try:
+            self.on_tray_notify(title, message)
+        except Exception:
+            pass
+
+    def launch_region_snip(self) -> bool:
+        """Open Windows Snipping Tool region capture overlay (ms-screenclip:)."""
+        if self.on_region_snip is not None:
+            return bool(self.on_region_snip())
+        if sys.platform != "win32":
+            return False
+        try:
+            os.startfile("ms-screenclip:")
+            return True
+        except OSError:
+            return False
 
     def shutdown_cleanup(self) -> None:
         self.clipboard.stop()
@@ -539,6 +624,13 @@ def create_app(state: ClipBeamState) -> FastAPI:
             local_path=saved_path,
             auto_copy=state.settings.auto_copy_received_images,
         )
+        title, msg = _format_tray_arrival(
+            state.settings.language,
+            device.name,
+            item.filename or clean_name,
+            item.copied_to_pc,
+        )
+        state.notify_tray(title, msg)
         return _encrypt_json_response(
             device,
             state,
@@ -631,6 +723,13 @@ def create_app(state: ClipBeamState) -> FastAPI:
             mime=final_mime,
             auto_copy_image=state.settings.auto_copy_received_images,
         )
+        title, msg = _format_tray_arrival(
+            state.settings.language,
+            device.name,
+            item.filename or final_path.name,
+            item.copied_to_pc,
+        )
+        state.notify_tray(title, msg)
         return _encrypt_json_response(
             device,
             state,
@@ -868,9 +967,27 @@ def create_app(state: ClipBeamState) -> FastAPI:
 
     @app.post("/api/desktop/files/stage", dependencies=[Depends(require_desktop)])
     async def desktop_stage_paths(req: StagePathsRequest):
+        path_objs = [Path(raw_path) for raw_path in req.paths]
+        has_dir = any(p.is_dir() for p in path_objs)
+        should_zip = req.as_zip or has_dir or (len(path_objs) > 1 and state.settings.auto_zip_multi_files)
+        if should_zip:
+            staged = state.downloads.stage_zip_bundle(
+                path_objs,
+                state.settings,
+                state.staged_dir,
+                bundle_name=req.bundle_name,
+            )
+            item = state.clipboard.record_pc_staged_file(
+                file_id=staged.file_id,
+                filename=staged.filename,
+                local_path=staged.path,
+                size=staged.size,
+                mime=staged.mime,
+            )
+            return {"items": [item.model_dump()]}
+
         staged_items = []
-        for raw_path in req.paths:
-            p = Path(raw_path)
+        for p in path_objs:
             mime, _ = mimetypes.guess_type(str(p))
             staged = state.downloads.stage_file(p, state.settings, mime=mime or "application/octet-stream")
             item = state.clipboard.record_pc_staged_file(
@@ -925,6 +1042,11 @@ def create_app(state: ClipBeamState) -> FastAPI:
     async def desktop_capture_screenshot():
         item = state.capture_and_stage_screenshot()
         return {"item": item.model_dump()}
+
+    @app.post("/api/desktop/snip", dependencies=[Depends(require_desktop)])
+    async def desktop_launch_snip():
+        ok = state.launch_region_snip()
+        return {"ok": ok, "paused": state.clipboard.paused}
 
     @app.post("/api/desktop/items/{item_id}/copy", dependencies=[Depends(require_desktop)])
     async def desktop_copy_item(item_id: str):

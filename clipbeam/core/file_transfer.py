@@ -9,12 +9,40 @@ import re
 import secrets
 import threading
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from clipbeam.core.config import BLOCKED_EXTENSIONS, AppSettings
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
+
+_INCOMPRESSIBLE_EXTS: frozenset[str] = frozenset(
+    {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".webp",
+        ".heic",
+        ".heif",
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".mp3",
+        ".m4a",
+        ".aac",
+        ".ogg",
+        ".zip",
+        ".7z",
+        ".rar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".pdf",
+    }
+)
 
 _WINDOWS_RESERVED = frozenset(
     {
@@ -363,6 +391,122 @@ class DownloadRegistry:
         with self._lock:
             self._files[file_id] = staged
         return staged
+
+    def stage_zip_bundle(
+        self,
+        paths: list[Path],
+        settings: AppSettings,
+        staged_dir: Path,
+        bundle_name: str | None = None,
+        max_files: int = 2000,
+    ) -> StagedFile:
+        """Package multiple files or folders into a size-capped ephemeral .zip archive."""
+        if not paths:
+            raise TransferPolicyError("NO_FILES", 400, "No files or folders selected.")
+
+        entries: list[tuple[Path, str]] = []
+        used_arcnames: set[str] = set()
+
+        def _unique_arcname(candidate_posix: str) -> str:
+            if candidate_posix not in used_arcnames:
+                used_arcnames.add(candidate_posix)
+                return candidate_posix
+            parent, sep, leaf = candidate_posix.rpartition("/")
+            leaf_path = Path(leaf)
+            stem = leaf_path.stem or "file"
+            suffix = leaf_path.suffix
+            idx = 1
+            while True:
+                dedup_leaf = f"{stem} ({idx}){suffix}"
+                full = f"{parent}{sep}{dedup_leaf}" if sep else dedup_leaf
+                if full not in used_arcnames:
+                    used_arcnames.add(full)
+                    return full
+                idx += 1
+
+        resolved_inputs = [Path(p) for p in paths]
+        for target in resolved_inputs:
+            if target.is_symlink():
+                continue
+            if target.is_file():
+                clean_leaf = sanitize_filename(target.name)
+                entries.append((target, _unique_arcname(clean_leaf)))
+                if len(entries) > max_files:
+                    raise TransferPolicyError("TOO_MANY_FILES", 400, f"Bundle exceeds {max_files} files.")
+            elif target.is_dir():
+                root_label = sanitize_filename(target.name)
+                for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                    dir_obj = Path(dirpath)
+                    dirnames[:] = [
+                        d for d in sorted(dirnames) if not (dir_obj / d).is_symlink()
+                    ]
+                    rel_dir = dir_obj.relative_to(target)
+                    safe_parts = [root_label] + [
+                        sanitize_filename(part)
+                        for part in rel_dir.parts
+                        if part not in ("", ".", "..")
+                    ]
+                    for fname in sorted(filenames):
+                        file_obj = dir_obj / fname
+                        if file_obj.is_symlink() or not file_obj.is_file():
+                            continue
+                        safe_leaf = sanitize_filename(fname)
+                        arcname = _unique_arcname("/".join(safe_parts + [safe_leaf]))
+                        entries.append((file_obj, arcname))
+                        if len(entries) > max_files:
+                            raise TransferPolicyError("TOO_MANY_FILES", 400, f"Bundle exceeds {max_files} files.")
+            else:
+                raise TransferPolicyError("FILE_NOT_FOUND", 404, f"Path not found: {target}")
+
+        if not entries:
+            raise TransferPolicyError("EMPTY_BUNDLE", 400, "Selected folder contains no files.")
+
+        if bundle_name:
+            clean_bundle = sanitize_filename(bundle_name)
+            if not clean_bundle.lower().endswith(".zip"):
+                clean_bundle = f"{clean_bundle}.zip"
+        elif len(resolved_inputs) == 1 and resolved_inputs[0].is_dir():
+            clean_bundle = sanitize_filename(f"{sanitize_filename(resolved_inputs[0].name)}.zip")
+        else:
+            clean_bundle = sanitize_filename(f"clipbeam_bundle_{len(entries)}files.zip")
+
+        max_bytes = settings.max_download_mb * 1024 * 1024
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        zip_path = staged_dir / f"bundle_{secrets.token_hex(8)}.zip"
+        try:
+            with zipfile.ZipFile(
+                zip_path,
+                mode="w",
+                compression=zipfile.ZIP_DEFLATED,
+                compresslevel=6,
+            ) as zf:
+                for src_file, arcname in entries:
+                    ext = src_file.suffix.lower()
+                    compress_type = zipfile.ZIP_STORED if ext in _INCOMPRESSIBLE_EXTS else zipfile.ZIP_DEFLATED
+                    zf.write(src_file, arcname=arcname, compress_type=compress_type)
+                    if zf.fp is not None and zf.fp.tell() > max_bytes:
+                        raise TransferPolicyError(
+                            "DOWNLOAD_TOO_LARGE",
+                            413,
+                            f"PC-to-phone file exceeds {settings.max_download_mb} MB limit.",
+                        )
+            if zip_path.stat().st_size > max_bytes:
+                raise TransferPolicyError(
+                    "DOWNLOAD_TOO_LARGE",
+                    413,
+                    f"PC-to-phone file exceeds {settings.max_download_mb} MB limit.",
+                )
+        except Exception:
+            zip_path.unlink(missing_ok=True)
+            raise
+
+        return self.stage_file(
+            zip_path,
+            settings,
+            display_name=clean_bundle,
+            mime="application/zip",
+            ephemeral=True,
+        )
 
     def get_file(self, file_id: str) -> StagedFile | None:
         with self._lock:

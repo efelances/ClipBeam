@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import zipfile
 
 import pytest
 
@@ -109,3 +110,57 @@ def test_download_registry_enforces_150mb_cap_and_chunks(tmp_path):
     with pytest.raises(TransferPolicyError) as exc_info:
         reg.stage_file(big_file, small_settings)
     assert exc_info.value.code == "DOWNLOAD_TOO_LARGE"
+
+
+def test_download_registry_stage_zip_bundle_folder_and_multi_files(tmp_path):
+    settings = AppSettings(save_dir=str(tmp_path), max_download_mb=10)
+    reg = DownloadRegistry()
+    staged_dir = tmp_path / "staged"
+
+    # Nested folder zip preserves relative tree & deletes ephemeral archive on remove_file
+    folder = tmp_path / "trip_photos"
+    (folder / "day1").mkdir(parents=True)
+    (folder / "root.txt").write_text("hello", encoding="utf-8")
+    (folder / "day1" / "pic.png").write_bytes(b"fakepng")
+    staged_folder = reg.stage_zip_bundle([folder], settings, staged_dir)
+    assert staged_folder.filename == "trip_photos.zip"
+    assert staged_folder.mime == "application/zip"
+    assert staged_folder.ephemeral is True
+    with zipfile.ZipFile(staged_folder.path, "r") as zf:
+        names = set(zf.namelist())
+        assert names == {"trip_photos/root.txt", "trip_photos/day1/pic.png"}
+        assert zf.read("trip_photos/root.txt") == b"hello"
+        assert zf.read("trip_photos/day1/pic.png") == b"fakepng"
+    zip_disk_path = staged_folder.path
+    reg.remove_file(staged_folder.file_id)
+    assert not zip_disk_path.exists()
+
+    # Multi-file zip deduplicates identical filenames from different subfolders
+    sub_a = tmp_path / "a"
+    sub_b = tmp_path / "b"
+    sub_a.mkdir()
+    sub_b.mkdir()
+    f1 = sub_a / "note.txt"
+    f2 = sub_b / "note.txt"
+    f1.write_text("first", encoding="utf-8")
+    f2.write_text("second", encoding="utf-8")
+    staged_multi = reg.stage_zip_bundle([f1, f2], settings, staged_dir)
+    assert staged_multi.filename == "clipbeam_bundle_2files.zip"
+    with zipfile.ZipFile(staged_multi.path, "r") as zf:
+        assert sorted(zf.namelist()) == ["note (1).txt", "note.txt"]
+    reg.remove_file(staged_multi.file_id)
+
+    # Empty folder raises EMPTY_BUNDLE
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(TransferPolicyError) as empty_exc:
+        reg.stage_zip_bundle([empty_dir], settings, staged_dir)
+    assert empty_exc.value.code == "EMPTY_BUNDLE"
+
+    # Oversize archive raises DOWNLOAD_TOO_LARGE and removes partial zip
+    huge_file = tmp_path / "huge.jpg"
+    huge_file.write_bytes(os.urandom(11 * 1024 * 1024))
+    with pytest.raises(TransferPolicyError) as size_exc:
+        reg.stage_zip_bundle([huge_file], settings, staged_dir)
+    assert size_exc.value.code == "DOWNLOAD_TOO_LARGE"
+    assert list(staged_dir.glob("*.zip")) == []

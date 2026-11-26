@@ -8,7 +8,9 @@ import json
 import os
 import secrets
 import time
+import zipfile
 from io import BytesIO
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -288,3 +290,139 @@ def test_e2e_pairing_clipboard_upload_download_isolation_and_revoke(tmp_path):
     )
     assert rev.status_code == 200
     assert lan_a.get("/api/v1/bootstrap", headers=dev_a._headers("GET", "/api/v1/bootstrap")).status_code == 401
+
+
+def test_v1_zip_bundle_snip_and_tray_notifications(tmp_path):
+    tray_events: list[tuple[str, str]] = []
+    snip_calls: list[bool] = []
+    adapter = MemoryClipboardAdapter()
+    state = ClipBeamState(
+        data_dir=tmp_path / "data",
+        clipboard_adapter=adapter,
+        port=47831,
+        lan_ip="192.168.1.50",
+        desktop_token="desk-v1",
+        on_tray_notify=lambda title, msg: tray_events.append((title, msg)),
+        on_region_snip=lambda: (snip_calls.append(True) or True),
+    )
+    save_dir = tmp_path / "downloads"
+    app = create_app(state)
+    desktop = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1:47831")
+    lan = TestClient(app, client=("192.168.1.105", 50005), base_url="http://192.168.1.50:47831")
+
+    assert (
+        desktop.patch(
+            "/api/desktop/settings",
+            json={"save_dir": str(save_dir), "language": "en"},
+            headers={"X-Desktop-Token": state.desktop_token},
+        ).status_code
+        == 200
+    )
+    dev = _pair_device(desktop, lan, state.desktop_token, "PixelPhone")
+
+    # Upload file from phone -> triggers privacy-safe tray notification with filename
+    payload = b"hello-v1-photo"
+    sha = hashlib.sha256(payload).hexdigest()
+    init_res = dev.post_encrypted_json(
+        "/api/v1/uploads/init",
+        f"{dev.device_id}|upload_init",
+        f"{dev.device_id}|upload_init_res",
+        {"filename": "receipt.txt", "size": len(payload), "mime": "text/plain", "total_chunks": 1},
+    )
+    uid = init_res["upload_id"]
+    enc_chunk = aead_encrypt(
+        dev.session_key,
+        DIR_PHONE_TO_PC,
+        dev._next_ctr(),
+        payload,
+        f"{dev.device_id}|upload_chunk|{uid}|0".encode("utf-8"),
+    )
+    c_path = f"/api/v1/uploads/{uid}/chunk/0"
+    assert lan.post(c_path, content=enc_chunk, headers=dev._headers("POST", c_path, enc_chunk)).status_code == 200
+    dev.post_encrypted_json(
+        f"/api/v1/uploads/{uid}/finalize",
+        f"{dev.device_id}|upload_fin|{uid}",
+        f"{dev.device_id}|upload_fin_res",
+        {"sha256": sha},
+    )
+    assert len(tray_events) == 1
+    assert "PixelPhone" in tray_events[0][0]
+    assert "receipt.txt" in tray_events[0][1]
+    assert "hello-v1-photo" not in tray_events[0][1]
+
+    # Disable tray_notifications -> sending image does NOT trigger tray notification
+    assert (
+        desktop.patch(
+            "/api/desktop/settings",
+            json={"tray_notifications": False},
+            headers={"X-Desktop-Token": state.desktop_token},
+        ).status_code
+        == 200
+    )
+    sig_buf = BytesIO()
+    Image.new("RGBA", (20, 20), (0, 0, 0, 0)).save(sig_buf, format="PNG")
+    dev.post_encrypted_json(
+        "/api/v1/clipboard/image",
+        f"{dev.device_id}|clip_image",
+        f"{dev.device_id}|clip_image_res",
+        {"filename": "sig.png", "png_b64": base64.b64encode(sig_buf.getvalue()).decode("ascii")},
+    )
+    assert len(tray_events) == 1
+
+    # Region snip endpoint requires desktop auth and invokes on_region_snip
+    assert lan.post("/api/desktop/snip", headers={"X-Desktop-Token": state.desktop_token}).status_code == 403
+    snip_res = desktop.post("/api/desktop/snip", headers={"X-Desktop-Token": state.desktop_token})
+    assert snip_res.status_code == 200
+    assert snip_res.json() == {"ok": True, "paused": False}
+    assert snip_calls == [True]
+
+    # Stage folder & multiple files -> bundled as 1-tap encrypted .zip for mobile download
+    folder = tmp_path / "docs_folder"
+    folder.mkdir()
+    (folder / "a.txt").write_text("alpha", encoding="utf-8")
+    (folder / "b.txt").write_text("beta", encoding="utf-8")
+    stage_dir_res = desktop.post(
+        "/api/desktop/files/stage",
+        json={"paths": [str(folder)]},
+        headers={"X-Desktop-Token": state.desktop_token},
+    )
+    assert stage_dir_res.status_code == 200
+    staged_item = stage_dir_res.json()["items"][0]
+    assert staged_item["filename"] == "docs_folder.zip"
+    fid = staged_item["file_id"]
+
+    meta = dev.get_encrypted_json(f"/api/v1/files/{fid}/meta", f"{dev.device_id}|file_meta|{fid}")
+    assert meta["filename"] == "docs_folder.zip"
+    assert meta["total_chunks"] == 1
+    chunk_path = f"/api/v1/files/{fid}/chunk/0"
+    chunk_resp = lan.get(chunk_path, headers=dev._headers("GET", chunk_path))
+    assert chunk_resp.status_code == 200
+    zip_bytes, _ = aead_decrypt(
+        dev.session_key, chunk_resp.content, DIR_PC_TO_PHONE, f"{dev.device_id}|file_chunk|{fid}|0".encode()
+    )
+    with zipfile.ZipFile(BytesIO(zip_bytes), "r") as zf:
+        assert sorted(zf.namelist()) == ["docs_folder/a.txt", "docs_folder/b.txt"]
+        assert zf.read("docs_folder/a.txt") == b"alpha"
+
+    # Multi-file staging when auto_zip_multi_files=True produces a single bundle
+    f_one = tmp_path / "one.txt"
+    f_two = tmp_path / "two.txt"
+    f_one.write_text("1", encoding="utf-8")
+    f_two.write_text("2", encoding="utf-8")
+    multi_res = desktop.post(
+        "/api/desktop/files/stage",
+        json={"paths": [str(f_one), str(f_two)]},
+        headers={"X-Desktop-Token": state.desktop_token},
+    )
+    assert multi_res.status_code == 200
+    assert len(multi_res.json()["items"]) == 1
+    assert multi_res.json()["items"][0]["filename"] == "clipbeam_bundle_2files.zip"
+
+    # Verify GitHub Actions CI & Release workflows exist
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    rel_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "pytest -v" in ci_yml
+    assert "scripts/build_windows.py --build-only" in rel_yml
+    assert "ClipBeam-Windows-x64.zip" in rel_yml
+    assert "SHA256SUMS.txt" in rel_yml

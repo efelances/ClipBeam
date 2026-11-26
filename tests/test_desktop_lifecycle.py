@@ -49,4 +49,4 @@ def test_cli_version_subprocess():
         text=True,
         check=True,
     )
-    assert proc.stdout.strip() == "0.1.0"
+    assert proc.stdout.strip() == "1.0.0"
