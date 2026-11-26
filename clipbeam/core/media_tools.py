@@ -10,6 +10,9 @@ from PIL import Image, ImageOps
 
 from clipbeam.core.file_transfer import resolve_unique_path
 
+MAX_DECODE_IMAGE_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = MAX_DECODE_IMAGE_PIXELS
+
 try:
     import pillow_heif  # type: ignore[import-untyped]
 

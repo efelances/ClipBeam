@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import locale
 import mimetypes
@@ -71,6 +72,28 @@ from clipbeam.server.ws_hub import WebSocketHub
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 LOOPBACK_ORIGIN_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_INLINE_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_MOBILE_REQUEST_BYTES = 24 * 1024 * 1024
+MAX_PAIR_REQUEST_BYTES = 64 * 1024
+
+
+def _is_safe_external_http_url(url: str) -> bool:
+    """Allow only http(s) URLs pointing outside loopback, localhost, and link-local addresses."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return not (ip.is_loopback or ip.is_unspecified or ip.is_link_local)
 
 
 def get_web_dir() -> Path:
@@ -428,6 +451,15 @@ def create_app(state: ClipBeamState) -> FastAPI:
                 state.audit_log.record("HOST_REJECTED", ip=_client_host(request), detail=host_only)
                 return JSONResponse(status_code=403, content={"code": "FORBIDDEN_HOST"})
 
+        if request.url.path.startswith("/api/pair/"):
+            raw_len = request.headers.get("content-length")
+            if raw_len is not None:
+                try:
+                    if int(raw_len) > MAX_PAIR_REQUEST_BYTES:
+                        return JSONResponse(status_code=413, content={"code": "PAYLOAD_TOO_LARGE"})
+                except ValueError:
+                    return JSONResponse(status_code=400, content={"code": "INVALID_CONTENT_LENGTH"})
+
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
@@ -464,16 +496,41 @@ def create_app(state: ClipBeamState) -> FastAPI:
         return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "detail": str(exc)})
 
     async def require_device(request: Request) -> tuple[TrustedDevice, bytes]:
-        body = await request.body()
+        raw_len = request.headers.get("content-length")
+        if raw_len is not None:
+            try:
+                content_length = int(raw_len)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail={"code": "INVALID_CONTENT_LENGTH"}) from exc
+            if content_length < 0:
+                raise HTTPException(status_code=400, detail={"code": "INVALID_CONTENT_LENGTH"})
+            if content_length > MAX_MOBILE_REQUEST_BYTES:
+                raise HTTPException(status_code=413, detail={"code": "PAYLOAD_TOO_LARGE"})
+
+        device_id = request.headers.get("X-Device-Id", "")
+        timestamp = request.headers.get("X-Timestamp", "")
+        nonce = request.headers.get("X-Nonce", "")
+        auth_hex = request.headers.get("X-Auth", "")
+        if not device_id or not timestamp or not nonce or not auth_hex:
+            raise PairingError("AUTH_REQUIRED", 401, "Authentication headers required.")
+
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > MAX_MOBILE_REQUEST_BYTES:
+                raise HTTPException(status_code=413, detail={"code": "PAYLOAD_TOO_LARGE"})
+            buf.extend(chunk)
+        body = bytes(buf)
         body_hash = hashlib.sha256(body).hexdigest()
         device = state.pairing.verify_request_auth(
-            device_id=request.headers.get("X-Device-Id", ""),
+            device_id=device_id,
             method=request.method,
             path=request.url.path,
-            timestamp=request.headers.get("X-Timestamp", ""),
-            nonce=request.headers.get("X-Nonce", ""),
+            timestamp=timestamp,
+            nonce=nonce,
             body_sha256_hex=body_hash,
-            auth_hex=request.headers.get("X-Auth", ""),
+            auth_hex=auth_hex,
             client_ip=_client_host(request),
         )
         return device, body
@@ -580,7 +637,13 @@ def create_app(state: ClipBeamState) -> FastAPI:
         if not text.strip():
             raise HTTPException(status_code=400, detail={"code": "EMPTY_TEXT"})
         item = state.clipboard.receive_phone_text(device.device_id, text)
-        if item.kind == "link" and state.settings.auto_open_links and not state.clipboard.paused and item.text:
+        if (
+            item.kind == "link"
+            and state.settings.auto_open_links
+            and not state.clipboard.paused
+            and item.text
+            and _is_safe_external_http_url(item.text)
+        ):
             try:
                 webbrowser.open(item.text.strip())
             except Exception:
@@ -1069,8 +1132,8 @@ def create_app(state: ClipBeamState) -> FastAPI:
         if item is None or item.kind != "link" or not item.text:
             raise HTTPException(status_code=404, detail={"code": "ITEM_NOT_FOUND"})
         url = item.text.strip()
-        if not (url.lower().startswith("http://") or url.lower().startswith("https://")):
-            raise HTTPException(status_code=400, detail={"code": "INVALID_URL"})
+        if not _is_safe_external_http_url(url):
+            raise HTTPException(status_code=400, detail={"code": "UNSAFE_URL"})
         webbrowser.open(url)
         return {"ok": True}
 

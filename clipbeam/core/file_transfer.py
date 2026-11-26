@@ -16,6 +16,7 @@ from pathlib import Path
 from clipbeam.core.config import BLOCKED_EXTENSIONS, AppSettings
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
+MAX_CONCURRENT_UPLOADS = 32
 
 _INCOMPRESSIBLE_EXTS: frozenset[str] = frozenset(
     {
@@ -187,25 +188,33 @@ class UploadManager:
         save_dir = Path(settings.save_dir)
         if settings.date_subfolders:
             save_dir = save_dir / time.strftime("%Y-%m-%d")
-        save_dir.mkdir(parents=True, exist_ok=True)
-        upload_id = secrets.token_hex(12)
-        part_path = save_dir / f".{upload_id}_{clean_name}.clipbeam.part"
-        part_path.touch()
 
-        now = time.time()
-        session = UploadSession(
-            upload_id=upload_id,
-            device_id=device_id,
-            sanitized_name=clean_name,
-            mime=(mime or "application/octet-stream")[:120],
-            size=size,
-            total_chunks=total_chunks,
-            save_dir=save_dir,
-            part_path=part_path,
-            created_at=now,
-            updated_at=now,
-        )
         with self._lock:
+            self.cleanup_stale()
+            if len(self._sessions) >= MAX_CONCURRENT_UPLOADS:
+                raise TransferPolicyError(
+                    "TOO_MANY_UPLOADS",
+                    429,
+                    "Too many concurrent upload sessions.",
+                )
+            save_dir.mkdir(parents=True, exist_ok=True)
+            upload_id = secrets.token_hex(12)
+            part_path = save_dir / f".{upload_id}_{clean_name}.clipbeam.part"
+            part_path.touch()
+
+            now = time.time()
+            session = UploadSession(
+                upload_id=upload_id,
+                device_id=device_id,
+                sanitized_name=clean_name,
+                mime=(mime or "application/octet-stream")[:120],
+                size=size,
+                total_chunks=total_chunks,
+                save_dir=save_dir,
+                part_path=part_path,
+                created_at=now,
+                updated_at=now,
+            )
             self._sessions[upload_id] = session
         return session
 

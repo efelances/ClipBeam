@@ -24,6 +24,7 @@ DIR_PHONE_TO_PC = 0x02
 
 PAIRING_TTL_SECONDS = 180
 MAX_PIN_ATTEMPTS = 5
+MAX_ACTIVE_CHALLENGES = 32
 AUTH_TIMESTAMP_WINDOW = 60
 NONCE_CACHE_TTL = 120
 
@@ -263,6 +264,12 @@ class PairingManager:
             session.challenges = {
                 cid: val for cid, val in session.challenges.items() if now - val[1] < 90.0
             }
+            if len(session.challenges) >= MAX_ACTIVE_CHALLENGES:
+                raise PairingError(
+                    "RATE_LIMITED",
+                    429,
+                    "Too many active pairing challenges; wait a moment.",
+                )
             challenge_id = secrets.token_hex(12)
             server_nonce = secrets.token_bytes(32)
             session.challenges[challenge_id] = (server_nonce, now)
