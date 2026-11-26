@@ -32,7 +32,7 @@ def test_web_routes_zero_cdn_palette_and_js_syntax(tmp_path):
         desktop_token="desk-tok",
     )
     app = create_app(state)
-    client = TestClient(app, client=("127.0.0.1", 50000))
+    client = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1:47831")
 
     for route in (
         "/m",

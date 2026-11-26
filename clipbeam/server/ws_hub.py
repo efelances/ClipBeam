@@ -77,6 +77,8 @@ class WebSocketHub:
 
     async def broadcast_mobile(self, payload: dict[str, Any], owner_device_id: str | None = None) -> None:
         """Broadcast payload to target device (if owner set) or all connected devices."""
+        if owner_device_id == "__desktop_only__":
+            return
         if owner_device_id is not None:
             await self.send_encrypted_to_device(owner_device_id, payload)
             return

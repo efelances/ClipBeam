@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import mimetypes
@@ -14,15 +15,17 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import asynccontextmanager
+import webbrowser
+from contextlib import asynccontextmanager, suppress
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote, urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from urllib.parse import unquote
 
 from clipbeam.core.clipboard_sync import ClipboardItem, ClipboardOSAdapter, ClipboardService
 from clipbeam.core.config import AppSettings, SettingsStore, get_app_data_dir
@@ -43,12 +46,30 @@ from clipbeam.core.file_transfer import (
     DownloadRegistry,
     TransferPolicyError,
     UploadManager,
+    cleanup_leftover_parts,
+    resolve_unique_path,
     sanitize_filename,
 )
-from clipbeam.core.network import generate_qr_svg, list_lan_interfaces, pick_lan_ip
+from clipbeam.core.media_tools import process_received_image
+from clipbeam.core.network import (
+    check_windows_firewall_status,
+    generate_qr_svg,
+    get_mdns_hostname,
+    list_lan_interfaces,
+    pick_lan_ip,
+)
+from clipbeam.core.security import SecurityAuditLog
+from clipbeam.desktop.windows_integration import (
+    is_context_menu_enabled,
+    is_startup_enabled,
+    set_context_menu_enabled,
+    set_startup_enabled,
+)
 from clipbeam.server.ws_hub import WebSocketHub
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+LOOPBACK_ORIGIN_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+MAX_INLINE_IMAGE_BYTES = 15 * 1024 * 1024
 
 
 def get_web_dir() -> Path:
@@ -77,6 +98,12 @@ class StagePathsRequest(BaseModel):
     paths: list[str]
 
 
+class SystemIntegrationRequest(BaseModel):
+    context_menu_enabled: bool | None = None
+    startup_enabled: bool | None = None
+    context_menu_label: str | None = None
+
+
 class SettingsPatchRequest(BaseModel):
     save_dir: str | None = None
     max_upload_mb: int | None = None
@@ -87,6 +114,18 @@ class SettingsPatchRequest(BaseModel):
     theme: str | None = None
     high_contrast: bool | None = None
     preferred_ip: str | None = None
+    clipboard_history_limit: int | None = None
+    auto_copy_received_images: bool | None = None
+    convert_heic_to_jpg: bool | None = None
+    keep_heic_original: bool | None = None
+    strip_exif: bool | None = None
+    date_subfolders: bool | None = None
+    auto_open_links: bool | None = None
+    smart_secret_guard: bool | None = None
+    auto_clear_minutes: int | None = None
+    pairing_on_demand: bool | None = None
+    use_mdns_url: bool | None = None
+    global_hotkeys: bool | None = None
 
 
 class ClipBeamState:
@@ -102,10 +141,14 @@ class ClipBeamState:
         on_pause_changed: Callable[[bool], None] | None = None,
         on_request_show_qr: Callable[[], None] | None = None,
         on_focus_window: Callable[[], None] | None = None,
+        on_settings_updated: Callable[[AppSettings], None] | None = None,
+        app_command: str | None = None,
+        app_icon_path: str | None = None,
     ) -> None:
         self.data_dir = Path(data_dir) if data_dir is not None else get_app_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.staged_dir = self.data_dir / "staged"
+        shutil.rmtree(self.staged_dir, ignore_errors=True)
         self.staged_dir.mkdir(parents=True, exist_ok=True)
 
         self.settings_store = SettingsStore(self.data_dir)
@@ -114,11 +157,16 @@ class ClipBeamState:
         self.lan_ip = lan_ip or pick_lan_ip(self.settings.preferred_ip)
         self.pc_name = socket.gethostname() or "Windows PC"
         self.desktop_token = desktop_token or secrets.token_hex(32)
+        self.audit_log = SecurityAuditLog(maxlen=50)
+
+        cleanup_leftover_parts(Path(self.settings.save_dir), max_age_sec=60)
 
         self.pairing = PairingManager(self.data_dir)
         self.clipboard = ClipboardService(
             adapter=clipboard_adapter,
             history_limit=self.settings.clipboard_history_limit,
+            smart_secret_guard=self.settings.smart_secret_guard,
+            on_secret_blocked=lambda cat: self.audit_log.record("SECRET_BLOCKED", detail=cat),
         )
         self.uploads = UploadManager()
         self.downloads = DownloadRegistry()
@@ -126,14 +174,18 @@ class ClipBeamState:
         self.on_pause_changed = on_pause_changed
         self.on_request_show_qr = on_request_show_qr
         self.on_focus_window = on_focus_window
+        self.on_settings_updated = on_settings_updated
+        self.app_command = app_command or f'"{sys.executable}"'
+        self.app_icon_path = app_icon_path or ""
 
         self._state_lock = threading.RLock()
         self._tx_counter = 0
         self._tx_lock = threading.Lock()
 
         self.clipboard.add_listener(self._on_clipboard_item)
-        # Create initial pairing session ready for immediate QR display
-        self.pairing.create_pairing_session()
+        # On-demand pairing gate: auto-open pairing only if no devices are remembered or gate is off
+        if not self.settings.pairing_on_demand or not self.pairing.list_devices():
+            self.pairing.create_pairing_session()
 
     def next_counter(self) -> int:
         with self._tx_lock:
@@ -142,6 +194,12 @@ class ClipBeamState:
 
     def _on_clipboard_item(self, item: ClipboardItem) -> None:
         self.ws_hub.dispatch_item_added(item.model_dump(), item.owner_device_id)
+
+    def allowed_http_hosts(self) -> set[str]:
+        hosts = {"127.0.0.1", "localhost", "::1", "[::1]", self.lan_ip.lower(), get_mdns_hostname().lower()}
+        for iface in list_lan_interfaces():
+            hosts.add(iface.ip.lower())
+        return hosts
 
     def current_qr_info(self) -> dict[str, Any]:
         session = self.pairing.get_active_pairing()
@@ -154,7 +212,8 @@ class ClipBeamState:
                 "url": None,
                 "svg": None,
             }
-        url = self.pairing.build_qr_url(self.lan_ip, self.port, session)
+        host = get_mdns_hostname() if self.settings.use_mdns_url else self.lan_ip
+        url = self.pairing.build_qr_url(host, self.port, session)
         return {
             "active": True,
             "pair_id": session.pair_id,
@@ -163,6 +222,31 @@ class ClipBeamState:
             "url": url,
             "svg": generate_qr_svg(url),
         }
+
+    def capture_and_stage_screenshot(self) -> ClipboardItem:
+        """Capture current desktop screen and push encrypted PNG to paired phones."""
+        from PIL import ImageGrab
+
+        shot = ImageGrab.grab(all_screens=True)
+        buf = BytesIO()
+        shot.convert("RGBA").save(buf, format="PNG", optimize=True)
+        png_bytes = buf.getvalue()
+        tmp_path = self.staged_dir / f"screen_{secrets.token_hex(6)}.png"
+        tmp_path.write_bytes(png_bytes)
+        staged = self.downloads.stage_file(
+            tmp_path,
+            self.settings,
+            display_name=f"screenshot_{int(time.time())}.png",
+            mime="image/png",
+            ephemeral=True,
+        )
+        return self.clipboard.record_pc_staged_file(
+            file_id=staged.file_id,
+            filename=staged.filename,
+            local_path=staged.path,
+            size=staged.size,
+            mime=staged.mime,
+        )
 
     def shutdown_cleanup(self) -> None:
         self.clipboard.stop()
@@ -175,8 +259,17 @@ def _client_host(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
+def _origin_is_loopback(origin: str) -> bool:
+    if not origin:
+        return True
+    parsed = urlparse(origin)
+    return (parsed.hostname or "").lower() in LOOPBACK_ORIGIN_NAMES
+
+
 def _require_loopback(request: Request) -> None:
     if _client_host(request) not in LOOPBACK_HOSTS:
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN_ORIGIN"})
+    if not _origin_is_loopback(request.headers.get("Origin", "")):
         raise HTTPException(status_code=403, detail={"code": "FORBIDDEN_ORIGIN"})
 
 
@@ -216,20 +309,73 @@ def create_app(state: ClipBeamState) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         state.ws_hub.bind_loop(asyncio.get_running_loop())
-        yield
+
+        async def _auto_clear_loop():
+            while True:
+                await asyncio.sleep(60)
+                mins = state.settings.auto_clear_minutes
+                if mins > 0:
+                    removed = state.clipboard.history.purge_expired(mins)
+                    for iid in removed:
+                        await state.ws_hub.broadcast_desktop({"type": "item_deleted", "item_id": iid})
+                        await state.ws_hub.broadcast_mobile({"type": "item_deleted", "item_id": iid})
+
+        task = asyncio.create_task(_auto_clear_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     app = FastAPI(title="ClipBeam", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @app.middleware("http")
+    async def security_headers_and_host_guard(request: Request, call_next):
+        raw_host = (request.headers.get("host") or "").strip().lower()
+        if raw_host:
+            # Handle IPv6 bracketed host or host:port
+            if raw_host.startswith("["):
+                host_only = raw_host.split("]")[0] + "]"
+            else:
+                host_only = raw_host.split(":")[0]
+            if host_only not in state.allowed_http_hosts():
+                state.audit_log.record("HOST_REJECTED", ip=_client_host(request), detail=host_only)
+                return JSONResponse(status_code=403, content={"code": "FORBIDDEN_HOST"})
+
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "img-src 'self' data: blob:; "
+            "style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; "
+            "connect-src 'self' ws: wss:; "
+            "object-src 'none'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'"
+        )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "geolocation=(), microphone=()"
+        if not request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     web_dir = get_web_dir()
     static_dir = web_dir / "static"
     if static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     @app.exception_handler(PairingError)
-    async def _pairing_exc_handler(_req: Request, exc: PairingError):
+    async def _pairing_exc_handler(req: Request, exc: PairingError):
+        state.audit_log.record(exc.code, ip=_client_host(req), detail=req.url.path)
         return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "detail": str(exc)})
 
     @app.exception_handler(TransferPolicyError)
-    async def _transfer_exc_handler(_req: Request, exc: TransferPolicyError):
+    async def _transfer_exc_handler(req: Request, exc: TransferPolicyError):
+        if exc.code in ("EXTENSION_BLOCKED", "CHECKSUM_MISMATCH"):
+            state.audit_log.record(exc.code, ip=_client_host(req))
         return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "detail": str(exc)})
 
     async def require_device(request: Request) -> tuple[TrustedDevice, bytes]:
@@ -276,15 +422,9 @@ def create_app(state: ClipBeamState) -> FastAPI:
             "short_name": "ClipBeam",
             "start_url": "/m",
             "display": "browser",
-            "background_color": "#F7F5F0",
+            "background_color": "#161513",
             "theme_color": "#245C46",
-            "icons": [
-                {
-                    "src": "/static/icon.svg",
-                    "sizes": "any",
-                    "type": "image/svg+xml",
-                }
-            ],
+            "icons": [{"src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
         }
         return JSONResponse(manifest, media_type="application/manifest+json")
 
@@ -293,10 +433,7 @@ def create_app(state: ClipBeamState) -> FastAPI:
     @app.post("/api/pair/challenge")
     async def pair_challenge(req: ChallengeRequest, request: Request):
         cid, server_nonce = state.pairing.issue_challenge(req.pair_id, _client_host(request))
-        return {
-            "challenge_id": cid,
-            "server_nonce": b64url_encode(server_nonce),
-        }
+        return {"challenge_id": cid, "server_nonce": b64url_encode(server_nonce)}
 
     @app.post("/api/pair/complete")
     async def pair_complete(req: CompletePairingRequest, request: Request):
@@ -316,6 +453,7 @@ def create_app(state: ClipBeamState) -> FastAPI:
             client_ip=_client_host(request),
             remember_allowed=remember,
         )
+        state.audit_log.record("PAIR_SUCCESS", ip=_client_host(request), detail=device.name)
         state.ws_hub.dispatch_desktop_event(
             {
                 "type": "pairing_updated",
@@ -357,10 +495,54 @@ def create_app(state: ClipBeamState) -> FastAPI:
         if not text.strip():
             raise HTTPException(status_code=400, detail={"code": "EMPTY_TEXT"})
         item = state.clipboard.receive_phone_text(device.device_id, text)
+        if item.kind == "link" and state.settings.auto_open_links and not state.clipboard.paused and item.text:
+            try:
+                webbrowser.open(item.text.strip())
+            except Exception:
+                pass
         return _encrypt_json_response(
             device,
             state,
             f"{device.device_id}|clip_text_res",
+            {"item": item.model_dump()},
+        )
+
+    @app.post("/api/v1/clipboard/image")
+    async def mobile_send_image(auth: tuple[TrustedDevice, bytes] = Depends(require_device)):
+        """Receive inline encrypted PNG (e.g., Signature Pad) and copy onto PC clipboard."""
+        device, body = auth
+        data = _decrypt_json_body(device, body, f"{device.device_id}|clip_image")
+        raw_b64 = str(data.get("png_b64", ""))
+        try:
+            png_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_IMAGE"}) from exc
+        if not png_bytes or len(png_bytes) > MAX_INLINE_IMAGE_BYTES or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise HTTPException(status_code=400, detail={"code": "INVALID_IMAGE"})
+
+        clean_name = sanitize_filename(str(data.get("filename", "signature.png")))
+        if not clean_name.lower().endswith(".png"):
+            clean_name = f"{clean_name}.png"
+        saved_path: Path | None = None
+        if data.get("save_to_disk"):
+            dest_dir = Path(state.settings.save_dir)
+            if state.settings.date_subfolders:
+                dest_dir = dest_dir / time.strftime("%Y-%m-%d")
+            dest = resolve_unique_path(dest_dir, clean_name)
+            dest.write_bytes(png_bytes)
+            saved_path = dest
+
+        item = state.clipboard.receive_phone_image(
+            device_id=device.device_id,
+            png_bytes=png_bytes,
+            filename=clean_name,
+            local_path=saved_path,
+            auto_copy=state.settings.auto_copy_received_images,
+        )
+        return _encrypt_json_response(
+            device,
+            state,
+            f"{device.device_id}|clip_image_res",
             {"item": item.model_dump()},
         )
 
@@ -433,12 +615,21 @@ def create_app(state: ClipBeamState) -> FastAPI:
             device_id=device.device_id,
             expected_sha256=str(data.get("sha256", "")),
         )
+        final_path = process_received_image(
+            completed.local_path,
+            convert_heic_to_jpg=state.settings.convert_heic_to_jpg,
+            keep_heic_original=state.settings.keep_heic_original,
+            strip_exif=state.settings.strip_exif,
+        )
+        final_mime = mimetypes.guess_type(str(final_path))[0] or completed.mime
+        final_size = final_path.stat().st_size if final_path.is_file() else completed.size
         item = state.clipboard.record_phone_file(
             device_id=device.device_id,
-            filename=completed.filename,
-            local_path=completed.local_path,
-            size=completed.size,
-            mime=completed.mime,
+            filename=final_path.name,
+            local_path=final_path,
+            size=final_size,
+            mime=final_mime,
+            auto_copy_image=state.settings.auto_copy_received_images,
         )
         return _encrypt_json_response(
             device,
@@ -462,7 +653,6 @@ def create_app(state: ClipBeamState) -> FastAPI:
         staged = state.downloads.get_file(file_id)
         if staged is None:
             raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
-        # Verify device is allowed to access this staged file via feed visibility
         allowed = any(it.file_id == file_id for it in state.clipboard.history.list_for_device(device.device_id))
         if not allowed:
             raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
@@ -504,6 +694,7 @@ def create_app(state: ClipBeamState) -> FastAPI:
     async def mobile_disconnect(auth: tuple[TrustedDevice, bytes] = Depends(require_device)):
         device, _ = auth
         state.pairing.revoke_device(device.device_id)
+        state.audit_log.record("DEVICE_FORGOT_PC", detail=device.name)
         await state.ws_hub.disconnect_device(device.device_id)
         state.ws_hub.dispatch_desktop_event(
             {"type": "devices_updated", "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids())}
@@ -572,12 +763,14 @@ def create_app(state: ClipBeamState) -> FastAPI:
             "pc_name": state.pc_name,
             "port": state.port,
             "lan_ip": state.lan_ip,
+            "mdns_host": get_mdns_hostname(),
             "interfaces": [iface.model_dump() for iface in list_lan_interfaces()],
             "paused": state.clipboard.paused,
             "settings": state.settings.model_dump(),
             "qr": state.current_qr_info(),
             "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids()),
             "items": [it.model_dump() for it in state.clipboard.history.list_for_desktop()],
+            "audit_log": state.audit_log.list_events(),
         }
 
     @app.post("/api/desktop/focus", dependencies=[Depends(require_desktop)])
@@ -620,9 +813,16 @@ def create_app(state: ClipBeamState) -> FastAPI:
 
         state.settings = updated
         state.settings_store.save(updated)
-        state.lan_ip = pick_lan_ip(updated.preferred_ip)
+        if patch.preferred_ip is not None:
+            state.lan_ip = pick_lan_ip(updated.preferred_ip)
         state.pairing.set_remember_devices(updated.remember_devices)
         state.clipboard.history.set_maxlen(updated.clipboard_history_limit)
+        state.clipboard.set_smart_secret_guard(updated.smart_secret_guard)
+        if state.on_settings_updated is not None:
+            try:
+                state.on_settings_updated(updated)
+            except Exception:
+                pass
 
         qr = state.current_qr_info()
         await state.ws_hub.broadcast_desktop(
@@ -650,6 +850,7 @@ def create_app(state: ClipBeamState) -> FastAPI:
     @app.post("/api/desktop/devices/{device_id}/revoke", dependencies=[Depends(require_desktop)])
     async def desktop_revoke_device(device_id: str):
         removed = state.pairing.revoke_device(device_id)
+        state.audit_log.record("DEVICE_REVOKED", detail=device_id[:8])
         await state.ws_hub.disconnect_device(device_id)
         devices = state.pairing.list_devices(state.ws_hub.connected_device_ids())
         await state.ws_hub.broadcast_desktop({"type": "devices_updated", "devices": devices})
@@ -659,6 +860,7 @@ def create_app(state: ClipBeamState) -> FastAPI:
     async def desktop_revoke_all():
         device_ids = [d["device_id"] for d in state.pairing.list_devices()]
         count = state.pairing.revoke_all()
+        state.audit_log.record("ALL_DEVICES_REVOKED", detail=str(count))
         for did in device_ids:
             await state.ws_hub.disconnect_device(did)
         await state.ws_hub.broadcast_desktop({"type": "devices_updated", "devices": []})
@@ -719,11 +921,35 @@ def create_app(state: ClipBeamState) -> FastAPI:
         )
         return {"item": item.model_dump()}
 
+    @app.post("/api/desktop/screenshot", dependencies=[Depends(require_desktop)])
+    async def desktop_capture_screenshot():
+        item = state.capture_and_stage_screenshot()
+        return {"item": item.model_dump()}
+
     @app.post("/api/desktop/items/{item_id}/copy", dependencies=[Depends(require_desktop)])
     async def desktop_copy_item(item_id: str):
         ok = state.clipboard.copy_item_to_pc_clipboard(item_id)
         if not ok:
             raise HTTPException(status_code=404, detail={"code": "ITEM_NOT_FOUND"})
+        return {"ok": True}
+
+    @app.post("/api/desktop/items/{item_id}/release", dependencies=[Depends(require_desktop)])
+    async def desktop_release_secret_item(item_id: str):
+        released = state.clipboard.release_blocked_item(item_id)
+        if released is None:
+            raise HTTPException(status_code=404, detail={"code": "ITEM_NOT_FOUND"})
+        state.audit_log.record("SECRET_MANUALLY_RELEASED")
+        return {"item": released.model_dump()}
+
+    @app.post("/api/desktop/items/{item_id}/open", dependencies=[Depends(require_desktop)])
+    async def desktop_open_item_link(item_id: str):
+        item = state.clipboard.history.get_for_desktop(item_id)
+        if item is None or item.kind != "link" or not item.text:
+            raise HTTPException(status_code=404, detail={"code": "ITEM_NOT_FOUND"})
+        url = item.text.strip()
+        if not (url.lower().startswith("http://") or url.lower().startswith("https://")):
+            raise HTTPException(status_code=400, detail={"code": "INVALID_URL"})
+        webbrowser.open(url)
         return {"ok": True}
 
     @app.post("/api/desktop/items/{item_id}/reveal", dependencies=[Depends(require_desktop)])
@@ -752,11 +978,53 @@ def create_app(state: ClipBeamState) -> FastAPI:
         )
         return {"ok": True}
 
+    @app.post("/api/desktop/panic-wipe", dependencies=[Depends(require_desktop)])
+    async def desktop_panic_wipe():
+        """Immediately erase all in-memory history, staged files, and active temp uploads."""
+        for it in state.clipboard.history.list_for_desktop():
+            if it.file_id:
+                state.downloads.remove_file(it.file_id)
+        state.clipboard.history.clear()
+        state.uploads.cleanup_all()
+        shutil.rmtree(state.staged_dir, ignore_errors=True)
+        state.staged_dir.mkdir(parents=True, exist_ok=True)
+        state.audit_log.record("PANIC_WIPE")
+        await state.ws_hub.broadcast_desktop({"type": "feed_cleared", "audit_log": state.audit_log.list_events()})
+        await state.ws_hub.broadcast_mobile({"type": "feed_cleared"})
+        return {"ok": True}
+
+    @app.get("/api/desktop/system", dependencies=[Depends(require_desktop)])
+    async def desktop_system_status():
+        return {
+            "mdns_host": get_mdns_hostname(),
+            "context_menu_enabled": is_context_menu_enabled(),
+            "startup_enabled": is_startup_enabled(),
+            "firewall": check_windows_firewall_status(state.port),
+            "audit_log": state.audit_log.list_events(),
+        }
+
+    @app.post("/api/desktop/system/integration", dependencies=[Depends(require_desktop)])
+    async def desktop_system_integration(req: SystemIntegrationRequest):
+        if req.context_menu_enabled is not None:
+            set_context_menu_enabled(
+                req.context_menu_enabled,
+                state.app_command,
+                icon_path=state.app_icon_path,
+                label=req.context_menu_label or "Send with ClipBeam",
+            )
+        if req.startup_enabled is not None:
+            set_startup_enabled(req.startup_enabled, state.app_command)
+        return {
+            "context_menu_enabled": is_context_menu_enabled(),
+            "startup_enabled": is_startup_enabled(),
+        }
+
     @app.websocket("/ws/desktop")
     async def desktop_websocket(websocket: WebSocket):
         state.ws_hub.bind_loop(asyncio.get_running_loop())
         host = websocket.client.host if websocket.client else ""
-        if host not in LOOPBACK_HOSTS:
+        origin = websocket.headers.get("origin", "")
+        if host not in LOOPBACK_HOSTS or not _origin_is_loopback(origin):
             await websocket.close(code=4403)
             return
         await websocket.accept()

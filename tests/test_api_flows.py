@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import secrets
 import time
+from io import BytesIO
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from clipbeam.core.clipboard_sync import MemoryClipboardAdapter, OSClipboardPayload
 from clipbeam.core.crypto_pair import (
@@ -135,9 +138,9 @@ def test_e2e_pairing_clipboard_upload_download_isolation_and_revoke(tmp_path):
     )
     save_dir = tmp_path / "downloads"
     app = create_app(state)
-    desktop = TestClient(app, client=("127.0.0.1", 50000))
-    lan_a = TestClient(app, client=("192.168.1.101", 50001))
-    lan_b = TestClient(app, client=("192.168.1.102", 50002))
+    desktop = TestClient(app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1:47831")
+    lan_a = TestClient(app, client=("192.168.1.101", 50001), base_url="http://192.168.1.50:47831")
+    lan_b = TestClient(app, client=("192.168.1.102", 50002), base_url="http://192.168.1.50:47831")
 
     # Update save_dir via desktop settings
     patch = desktop.patch(
@@ -244,6 +247,39 @@ def test_e2e_pairing_clipboard_upload_download_isolation_and_revoke(tmp_path):
     )
     assert paused_sent["item"]["copied_to_pc"] is False
     assert adapter.written_texts[-1] == "from iPhone"
+
+    # Unpause and send inline signature PNG -> auto-copied to PC clipboard
+    desktop.post("/api/desktop/pause", json={"paused": False}, headers={"X-Desktop-Token": state.desktop_token})
+    sig_buf = BytesIO()
+    Image.new("RGBA", (60, 30), (0, 0, 0, 0)).save(sig_buf, format="PNG")
+    sig_res = dev_a.post_encrypted_json(
+        "/api/v1/clipboard/image",
+        f"{dev_a.device_id}|clip_image",
+        f"{dev_a.device_id}|clip_image_res",
+        {"filename": "signature.png", "png_b64": base64.b64encode(sig_buf.getvalue()).decode("ascii")},
+    )
+    assert sig_res["item"]["copied_to_pc"] is True
+    assert adapter.written_images == [sig_buf.getvalue()]
+
+    # Secret Guard hides API key from phone until desktop releases it
+    secret_item = state.clipboard.handle_os_clipboard_event(
+        OSClipboardPayload(kind="text", text="sk-proj-abcdefghijklmnopqrstuvwxyz123456")
+    )
+    assert secret_item is not None and secret_item.blocked_secret_type == "api_key"
+    boot_b2 = dev_b.get_encrypted_json("/api/v1/bootstrap", f"{dev_b.device_id}|bootstrap")
+    assert all(it.get("item_id") != secret_item.item_id for it in boot_b2["items"])
+    rel = desktop.post(
+        f"/api/desktop/items/{secret_item.item_id}/release",
+        headers={"X-Desktop-Token": state.desktop_token},
+    )
+    assert rel.status_code == 200
+    boot_b3 = dev_b.get_encrypted_json("/api/v1/bootstrap", f"{dev_b.device_id}|bootstrap")
+    assert any(it.get("item_id") == secret_item.item_id for it in boot_b3["items"])
+
+    # Panic wipe clears all items
+    pw = desktop.post("/api/desktop/panic-wipe", headers={"X-Desktop-Token": state.desktop_token})
+    assert pw.status_code == 200
+    assert state.clipboard.history.list_for_desktop() == []
 
     # Revoke Device A -> subsequent requests fail with 401
     rev = desktop.post(
