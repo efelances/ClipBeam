@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#245C46">
+  <title>ClipBeam</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="/static/icon.svg" alt="ClipBeam">
+        <span>ClipBeam</span>
+      </div>
+      <div class="topbar-controls">
+        <span id="mobileConnPill" class="pill"><span class="dot"></span><span id="mobileConnText"></span></span>
+        <select id="mobileLangSelect" class="select btn-sm" style="width:auto" aria-label="Language">
+          <option value="en">EN</option>
+          <option value="tr">TR</option>
+          <option value="de">DE</option>
+          <option value="es">ES</option>
+        </select>
+        <button id="mobileContrastBtn" class="btn btn-sm" type="button" data-i18n="contrast_toggle"></button>
+        <button id="disconnectBtn" class="btn btn-sm hidden" type="button" data-i18n="disconnect_btn"></button>
+      </div>
+    </header>
+
+    <section id="pairView" class="card hidden">
+      <strong data-i18n="mobile_pair_title"></strong>
+      <div class="hint" data-i18n="mobile_pair_sub"></div>
+      <div id="noQrBanner" class="alert-banner hidden" data-i18n="mobile_no_qr"></div>
+      <div class="field">
+        <label for="pinInput" data-i18n="pin_label"></label>
+        <input id="pinInput" class="input pin-input" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000">
+      </div>
+      <div class="field">
+        <label for="deviceNameInput" data-i18n="device_name_label"></label>
+        <input id="deviceNameInput" class="input" type="text" maxlength="40">
+      </div>
+      <div id="pairError" class="alert-banner hidden"></div>
+      <button id="connectBtn" class="btn btn-primary btn-lg" type="button" data-i18n="connect_btn"></button>
+    </section>
+
+    <div id="mainView" class="hidden" style="display:flex;flex-direction:column;gap:12px">
+      <div id="mobilePauseBanner" class="alert-banner hidden" data-i18n="pause_banner_mobile"></div>
+
+      <section class="card">
+        <button id="pickPhotosBtn" class="btn btn-primary btn-lg" type="button" data-i18n="send_files_btn"></button>
+        <div class="hint" style="text-align:center" data-i18n="send_files_sub"></div>
+        <input id="mobileFileInput" type="file" multiple class="hidden">
+
+        <div class="field" style="margin-top:4px">
+          <label for="textInput" data-i18n="send_text_label"></label>
+          <textarea id="textInput" class="textarea" rows="3"></textarea>
+          <div class="row" style="justify-content:flex-end">
+            <button id="sendTextBtn" class="btn btn-primary" type="button" data-i18n="send_text_btn"></button>
+          </div>
+        </div>
+      </section>
+
+      <section id="queueCard" class="card hidden">
+        <strong data-i18n="queue_title"></strong>
+        <div id="queueList" class="feed-list"></div>
+      </section>
+
+      <section class="card">
+        <strong data-i18n="feed_title"></strong>
+        <div id="mobileFeedEmpty" class="hint" data-i18n="feed_empty"></div>
+        <div id="mobileFeedList" class="feed-list"></div>
+      </section>
+    </div>
+  </div>
+
+  <script src="/static/crypto.js"></script>
+  <script src="/static/mobile.js"></script>
+</body>
+</html>
