@@ -101,3 +101,46 @@ def test_password_manager_exclusion_pause_and_echo_suppression():
     assert svc.copy_item_to_pc_clipboard(paused_item.item_id) is True
     assert paused_item.copied_to_pc is True
     assert adapter.written_texts == ["merhaba pano", "do not overwrite"]
+
+
+def test_secret_guard_signature_image_smart_metadata_and_auto_clear(tmp_path):
+    adapter = MemoryClipboardAdapter()
+    blocked_events = []
+    svc = ClipboardService(
+        adapter=adapter,
+        smart_secret_guard=True,
+        on_secret_blocked=blocked_events.append,
+    )
+    svc.start()
+
+    # Secret Guard blocks API key from reaching any phone
+    secret_item = svc.handle_os_clipboard_event(
+        OSClipboardPayload(kind="text", text="ghp_1234567890abcdef1234567890abcdef")
+    )
+    assert secret_item is not None
+    assert secret_item.blocked_secret_type == "api_key"
+    assert secret_item.owner_device_id == "__desktop_only__"
+    assert blocked_events == ["api_key"]
+    assert svc.history.list_for_device("dev-1") == []
+
+    # Manual release makes it visible to phones
+    released = svc.release_blocked_item(secret_item.item_id)
+    assert released is not None and released.blocked_secret_type is None
+    assert any(it.item_id == secret_item.item_id for it in svc.history.list_for_device("dev-1"))
+
+    # OTP & phone metadata extracted cleanly
+    otp_item = svc.handle_os_clipboard_event(
+        OSClipboardPayload(kind="text", text="Doğrulama kodunuz: 519204")
+    )
+    assert otp_item is not None and otp_item.otp_code == "519204"
+
+    # Signature PNG from phone auto-copies to PC clipboard
+    sig_png = _sample_png(120, 60)
+    sig_item = svc.receive_phone_image("dev-1", sig_png, filename="signature.png", auto_copy=True)
+    assert sig_item.copied_to_pc is True
+    assert adapter.written_images == [sig_png]
+
+    # Auto-clear removes expired items
+    sig_item.created_at -= 1200
+    evicted = svc.history.purge_expired(10)
+    assert sig_item.item_id in evicted

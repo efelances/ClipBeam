@@ -20,6 +20,9 @@ from typing import Callable, Literal, Protocol
 from PIL import BmpImagePlugin, Image
 from pydantic import BaseModel
 
+from clipbeam.core.media_tools import image_file_to_png_bytes
+from clipbeam.core.security import detect_sensitive_secret, extract_smart_metadata
+
 MAX_TEXT_BYTES = 1024 * 1024  # 1 MiB clipboard text limit
 PREVIEW_MAX_SIDE = 360
 ECHO_WINDOW_SECONDS = 3.0
@@ -248,8 +251,11 @@ class Win32ClipboardAdapter:
         import win32con  # type: ignore[import-untyped]
 
         with Image.open(BytesIO(png_bytes)) as img:
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
             bmp = BytesIO()
-            img.convert("RGB").save(bmp, format="BMP")
+            bg.save(bmp, format="BMP")
             dib = bmp.getvalue()[14:]
 
         with self._write_lock:
@@ -263,6 +269,8 @@ class Win32ClipboardAdapter:
                 return
             try:
                 win32clipboard.EmptyClipboard()
+                cf_png = win32clipboard.RegisterClipboardFormat("PNG")
+                win32clipboard.SetClipboardData(cf_png, png_bytes)
                 win32clipboard.SetClipboardData(win32con.CF_DIB, dib)
             finally:
                 try:
@@ -287,6 +295,9 @@ class ClipboardItem(BaseModel):
     file_id: str | None = None
     local_path: str | None = None
     copied_to_pc: bool = False
+    blocked_secret_type: str | None = None
+    otp_code: str | None = None
+    phone_number: str | None = None
 
 
 def make_image_preview_b64(image_bytes: bytes, max_side: int = PREVIEW_MAX_SIDE) -> str | None:
@@ -385,6 +396,23 @@ class ClipboardHistory:
             self._items.clear()
             self._blobs.clear()
 
+    def purge_expired(self, max_age_minutes: int) -> list[str]:
+        """Evict items older than max_age_minutes and return removed item IDs."""
+        if max_age_minutes <= 0:
+            return []
+        cutoff = time.time() - (max_age_minutes * 60.0)
+        removed: list[str] = []
+        with self._lock:
+            kept: deque[ClipboardItem] = deque()
+            for it in self._items:
+                if it.created_at < cutoff:
+                    removed.append(it.item_id)
+                    self._blobs.pop(it.item_id, None)
+                else:
+                    kept.append(it)
+            self._items = kept
+        return removed
+
 
 class ClipboardService:
     """Coordinates OS clipboard watching, sensitive pause, echo suppression, and history."""
@@ -393,14 +421,27 @@ class ClipboardService:
         self,
         adapter: ClipboardOSAdapter | None = None,
         history_limit: int = 25,
+        smart_secret_guard: bool = True,
+        on_secret_blocked: Callable[[str], None] | None = None,
     ) -> None:
         self.adapter: ClipboardOSAdapter = adapter if adapter is not None else Win32ClipboardAdapter()
         self.history = ClipboardHistory(maxlen=history_limit)
         self._lock = threading.RLock()
         self._paused = False
+        self._smart_secret_guard = smart_secret_guard
+        self._on_secret_blocked = on_secret_blocked
         self._echo_hashes: dict[str, float] = {}
         self._last_captured_hash: str | None = None
         self._listeners: list[Callable[[ClipboardItem], None]] = []
+
+    @property
+    def smart_secret_guard(self) -> bool:
+        with self._lock:
+            return self._smart_secret_guard
+
+    def set_smart_secret_guard(self, enabled: bool) -> None:
+        with self._lock:
+            self._smart_secret_guard = bool(enabled)
 
     @property
     def paused(self) -> bool:
@@ -464,19 +505,30 @@ class ClipboardService:
                 if digest == self._last_captured_hash:
                     return None
                 self._last_captured_hash = digest
-            kind: Literal["text", "link"] = "link" if _URL_RE.match(payload.text.strip()) else "text"
+                guard_on = self._smart_secret_guard
+            meta = extract_smart_metadata(payload.text)
+            secret_type = detect_sensitive_secret(payload.text) if guard_on else None
+            kind: Literal["text", "link"] = "link" if meta["is_url"] else "text"
             item = ClipboardItem(
                 item_id=secrets.token_hex(10),
                 kind=kind,
                 direction="pc_to_phone",
-                owner_device_id=None,
+                owner_device_id="__desktop_only__" if secret_type else None,
                 created_at=time.time(),
                 text=payload.text,
                 size=len(payload.text.encode("utf-8")),
                 mime="text/plain",
+                blocked_secret_type=secret_type,
+                otp_code=None if secret_type else meta["otp_code"],
+                phone_number=None if secret_type else meta["phone_number"],
             )
             self.history.add(item)
             self._notify(item)
+            if secret_type and self._on_secret_blocked is not None:
+                try:
+                    self._on_secret_blocked(secret_type)
+                except Exception:
+                    pass
             return item
 
         if payload.kind == "image" and payload.image_png:
@@ -508,7 +560,8 @@ class ClipboardService:
     def receive_phone_text(self, device_id: str, text: str) -> ClipboardItem:
         """Accept text from a paired phone; write to PC clipboard only when not paused."""
         clean_text = text if len(text.encode("utf-8", errors="ignore")) <= MAX_TEXT_BYTES else text[:500_000]
-        kind: Literal["text", "link"] = "link" if _URL_RE.match(clean_text.strip()) else "text"
+        meta = extract_smart_metadata(clean_text)
+        kind: Literal["text", "link"] = "link" if meta["is_url"] else "text"
         copied = False
         if not self.paused:
             self._record_echo(_hash_text(clean_text))
@@ -525,8 +578,56 @@ class ClipboardService:
             size=len(clean_text.encode("utf-8")),
             mime="text/plain",
             copied_to_pc=copied,
+            otp_code=meta["otp_code"],
+            phone_number=meta["phone_number"],
         )
         self.history.add(item)
+        self._notify(item)
+        return item
+
+    def receive_phone_image(
+        self,
+        device_id: str,
+        png_bytes: bytes,
+        filename: str = "signature.png",
+        local_path: Path | None = None,
+        auto_copy: bool = True,
+    ) -> ClipboardItem:
+        """Accept PNG bytes (e.g. mobile Signature Pad) and optionally copy to PC clipboard."""
+        copied = False
+        if auto_copy and not self.paused:
+            self._record_echo(_hash_bytes(png_bytes))
+            self.adapter.write_image_png(png_bytes)
+            copied = True
+        preview = make_image_preview_b64(png_bytes)
+        item = ClipboardItem(
+            item_id=secrets.token_hex(10),
+            kind="image",
+            direction="phone_to_pc",
+            owner_device_id=device_id,
+            created_at=time.time(),
+            filename=filename,
+            size=len(png_bytes),
+            mime="image/png",
+            preview_b64=preview,
+            local_path=str(local_path) if local_path else None,
+            copied_to_pc=copied,
+        )
+        self.history.add(item, blob=png_bytes)
+        self._notify(item)
+        return item
+
+    def release_blocked_item(self, item_id: str) -> ClipboardItem | None:
+        """Manually allow a Secret-Guard-blocked item to be shared with phones."""
+        item = self.history.get_for_desktop(item_id)
+        if item is None or item.owner_device_id != "__desktop_only__":
+            return None
+        item.owner_device_id = None
+        item.blocked_secret_type = None
+        if item.text:
+            meta = extract_smart_metadata(item.text)
+            item.otp_code = meta["otp_code"]
+            item.phone_number = meta["phone_number"]
         self._notify(item)
         return item
 
@@ -537,6 +638,7 @@ class ClipboardService:
         local_path: Path,
         size: int,
         mime: str,
+        auto_copy_image: bool = False,
     ) -> ClipboardItem:
         """Add an uploaded phone file/photo to the desktop & owning-device feed."""
         is_image = (mime or "").startswith("image/") or local_path.suffix.lower() in {
@@ -546,6 +648,8 @@ class ClipboardService:
             ".webp",
             ".gif",
             ".bmp",
+            ".heic",
+            ".heif",
         }
         preview = None
         if is_image and size <= 30 * 1024 * 1024:
@@ -553,6 +657,14 @@ class ClipboardService:
                 preview = make_image_preview_b64(local_path.read_bytes())
             except Exception:
                 preview = None
+
+        copied = False
+        if is_image and auto_copy_image and not self.paused and size <= 30 * 1024 * 1024:
+            png_bytes = image_file_to_png_bytes(local_path)
+            if png_bytes:
+                self._record_echo(_hash_bytes(png_bytes))
+                self.adapter.write_image_png(png_bytes)
+                copied = True
 
         item = ClipboardItem(
             item_id=secrets.token_hex(10),
@@ -565,6 +677,7 @@ class ClipboardService:
             mime=mime,
             preview_b64=preview,
             local_path=str(local_path),
+            copied_to_pc=copied,
         )
         self.history.add(item)
         self._notify(item)
@@ -630,13 +743,8 @@ class ClipboardService:
             return True
 
         if item.local_path and item.kind == "image":
-            p = Path(item.local_path)
-            if p.is_file():
-                raw = p.read_bytes()
-                with Image.open(BytesIO(raw)) as img:
-                    png_buf = BytesIO()
-                    img.convert("RGBA").save(png_buf, format="PNG")
-                    png_bytes = png_buf.getvalue()
+            png_bytes = image_file_to_png_bytes(Path(item.local_path))
+            if png_bytes:
                 self._record_echo(_hash_bytes(png_bytes))
                 self.adapter.write_image_png(png_bytes)
                 item.copied_to_pc = True

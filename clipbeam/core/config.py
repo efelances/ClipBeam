@@ -61,6 +61,17 @@ class AppSettings(BaseModel):
     high_contrast: bool = False
     preferred_ip: str = ""
     clipboard_history_limit: int = Field(default=25, ge=5, le=100)
+    auto_copy_received_images: bool = True
+    convert_heic_to_jpg: bool = True
+    keep_heic_original: bool = False
+    strip_exif: bool = False
+    date_subfolders: bool = False
+    auto_open_links: bool = False
+    smart_secret_guard: bool = True
+    auto_clear_minutes: Literal[0, 5, 15, 30, 60] = 0
+    pairing_on_demand: bool = True
+    use_mdns_url: bool = False
+    global_hotkeys: bool = True
 
 
 class SettingsStore:

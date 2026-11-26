@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
+import subprocess
+import sys
 from io import BytesIO
 
 import qrcode
@@ -149,3 +152,29 @@ def generate_qr_svg(url: str) -> str:
     buf = BytesIO()
     img.save(buf)
     return buf.getvalue().decode("utf-8")
+
+
+def get_mdns_hostname() -> str:
+    """Return local mDNS .local hostname for resilient mobile bookmarks."""
+    raw = socket.gethostname() or "clipbeam"
+    clean = re.sub(r"[^a-zA-Z0-9-]", "-", raw).strip("-").lower() or "clipbeam"
+    return f"{clean}.local"
+
+
+def check_windows_firewall_status(port: int) -> dict:
+    """Check whether Windows Defender Firewall has an inbound allow rule for ClipBeam or port."""
+    if sys.platform != "win32":
+        return {"checked": False, "allowed": True, "port": port}
+    try:
+        proc = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", "name=all", "dir=in"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = proc.stdout or ""
+        allowed = ("ClipBeam" in out) or (f"LocalPort:                            {port}" in out) or (f" {port}\n" in out)
+        return {"checked": True, "allowed": bool(allowed), "port": port}
+    except Exception:
+        return {"checked": False, "allowed": False, "port": port}

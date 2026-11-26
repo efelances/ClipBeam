@@ -157,6 +157,8 @@ class UploadManager:
             raise TransferPolicyError("INVALID_CHUNK_COUNT", 400, "Unexpected chunk count.")
 
         save_dir = Path(settings.save_dir)
+        if settings.date_subfolders:
+            save_dir = save_dir / time.strftime("%Y-%m-%d")
         save_dir.mkdir(parents=True, exist_ok=True)
         upload_id = secrets.token_hex(12)
         part_path = save_dir / f".{upload_id}_{clean_name}.clipbeam.part"
@@ -386,3 +388,20 @@ class DownloadRegistry:
                 staged.path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def cleanup_leftover_parts(save_dir: Path, max_age_sec: int = 3600) -> int:
+    """Remove orphaned *.clipbeam.part temporary files left behind after crashes."""
+    root = Path(save_dir)
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - max_age_sec
+    removed = 0
+    for part in root.rglob("*.clipbeam.part"):
+        try:
+            if part.is_file() and part.stat().st_mtime <= cutoff:
+                part.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed

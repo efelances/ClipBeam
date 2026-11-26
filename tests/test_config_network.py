@@ -19,6 +19,10 @@ def test_settings_store_roundtrip_and_bounds(tmp_path):
     assert default_settings.max_download_mb == 150
     assert default_settings.block_executables is True
     assert default_settings.remember_devices is True
+    assert default_settings.auto_copy_received_images is True
+    assert default_settings.convert_heic_to_jpg is True
+    assert default_settings.smart_secret_guard is True
+    assert default_settings.auto_clear_minutes == 0
 
     updated = AppSettings(
         port=48100,
@@ -28,8 +32,20 @@ def test_settings_store_roundtrip_and_bounds(tmp_path):
         block_executables=False,
         remember_devices=False,
         language="tr",
+        theme="light",
         high_contrast=True,
         preferred_ip="192.168.1.55",
+        auto_copy_received_images=False,
+        convert_heic_to_jpg=False,
+        keep_heic_original=True,
+        strip_exif=True,
+        date_subfolders=True,
+        auto_open_links=True,
+        smart_secret_guard=False,
+        auto_clear_minutes=15,
+        pairing_on_demand=False,
+        use_mdns_url=True,
+        global_hotkeys=False,
     )
     store.save(updated)
     loaded = store.load()
