@@ -6,11 +6,15 @@
   const DESKTOP_TOKEN = params.get("t") || window.sessionStorage.getItem("cb_desktop_token") || "";
   if (DESKTOP_TOKEN) {
     window.sessionStorage.setItem("cb_desktop_token", DESKTOP_TOKEN);
+    if (params.has("t")) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
   }
 
   let i18nDict = {};
   let currentLang = "en";
   let stateData = null;
+  let systemData = null;
   let qrVisible = true;
   let ws = null;
 
@@ -34,23 +38,6 @@
     return str;
   }
 
-  function applyTranslations() {
-    document.querySelectorAll("[data-i18n]").forEach((el) => {
-      el.textContent = t(el.getAttribute("data-i18n"));
-    });
-    const langSel = $("langSelect");
-    if (langSel) langSel.value = currentLang;
-    updateThemeBtn();
-    if (stateData) {
-      renderHeaderStatus();
-      renderPause();
-      renderQr();
-      renderDropSub();
-      renderFeed();
-      renderDevices();
-    }
-  }
-
   function updateThemeBtn() {
     const btn = $("themeBtn");
     if (!btn) return;
@@ -72,6 +59,37 @@
       document.documentElement.setAttribute("data-contrast", "high");
     } else {
       document.documentElement.removeAttribute("data-contrast");
+    }
+  }
+
+  function applyTranslations() {
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = t(el.getAttribute("data-i18n"));
+    });
+    const langSel = $("langSelect");
+    if (langSel) langSel.value = currentLang;
+
+    // Update dynamic minutes labels in autoClearSelect
+    const acSel = $("autoClearSelect");
+    if (acSel) {
+      for (const opt of acSel.options) {
+        if (opt.value === "0") opt.textContent = t("auto_clear_off");
+        else opt.textContent = t("auto_clear_mins", { m: opt.value });
+      }
+    }
+
+    updateThemeBtn();
+    if (stateData) {
+      const mdnsLbl = $("useMdnsLabel");
+      if (mdnsLbl) mdnsLbl.textContent = t("use_mdns_label", { host: stateData.mdns_host || "pc.local" });
+      renderHeaderStatus();
+      renderPause();
+      renderQr();
+      renderDropSub();
+      renderFeed();
+      renderDevices();
+      renderAuditLog();
+      renderFirewallStatus();
     }
   }
 
@@ -129,8 +147,24 @@
   function renderQr() {
     const qr = stateData && stateData.qr;
     const qrBody = $("qrBody");
+    const qrInactiveHint = $("qrInactiveHint");
     const miniBtn = $("showQrMiniBtn");
     const toggleBtn = $("toggleQrBtn");
+
+    if (!qr || !qr.active) {
+      qrBody.classList.add("hidden");
+      qrInactiveHint.classList.remove("hidden");
+      miniBtn.classList.add("hidden");
+      toggleBtn.classList.add("hidden");
+      $("qrBox").textContent = "";
+      $("pinDisplay").textContent = "------";
+      $("urlText").textContent = "";
+      return;
+    }
+
+    qrInactiveHint.classList.add("hidden");
+    toggleBtn.classList.remove("hidden");
+
     if (qrVisible) {
       qrBody.classList.remove("hidden");
       miniBtn.classList.add("hidden");
@@ -139,14 +173,6 @@
       qrBody.classList.add("hidden");
       miniBtn.classList.remove("hidden");
       toggleBtn.textContent = t("show_qr");
-    }
-
-    if (!qr || !qr.active) {
-      $("qrBox").textContent = "";
-      $("pinDisplay").textContent = "------";
-      $("urlText").textContent = "";
-      $("expiryText").textContent = t("expired_msg");
-      return;
     }
 
     const parser = new DOMParser();
@@ -164,7 +190,7 @@
     const ifaces = (stateData && stateData.interfaces) || [];
     const nicRow = $("nicRow");
     const nicSel = $("nicSelect");
-    if (ifaces.length > 1) {
+    if (ifaces.length > 0) {
       nicRow.classList.remove("hidden");
       nicSel.textContent = "";
       for (const iface of ifaces) {
@@ -206,7 +232,7 @@
 
     for (const item of items) {
       const card = document.createElement("div");
-      card.className = "feed-item";
+      card.className = "feed-item" + (item.blocked_secret_type ? " secret-card" : "");
 
       const meta = document.createElement("div");
       meta.className = "feed-meta";
@@ -217,6 +243,13 @@
       meta.appendChild(dirSpan);
       meta.appendChild(timeSpan);
       card.appendChild(meta);
+
+      if (item.blocked_secret_type) {
+        const warn = document.createElement("div");
+        warn.className = "alert-banner";
+        warn.textContent = t("secret_blocked_banner", { type: item.blocked_secret_type });
+        card.appendChild(warn);
+      }
 
       if (item.text) {
         const textDiv = document.createElement("div");
@@ -242,6 +275,43 @@
 
       const actions = document.createElement("div");
       actions.className = "feed-actions";
+
+      if (item.blocked_secret_type) {
+        const relBtn = document.createElement("button");
+        relBtn.type = "button";
+        relBtn.className = "btn btn-sm btn-danger";
+        relBtn.textContent = t("release_secret");
+        relBtn.addEventListener("click", async () => {
+          await apiFetch("/api/desktop/items/" + encodeURIComponent(item.item_id) + "/release", { method: "POST" });
+        });
+        actions.appendChild(relBtn);
+      }
+
+      if (item.otp_code) {
+        const otpBtn = document.createElement("button");
+        otpBtn.type = "button";
+        otpBtn.className = "btn btn-sm btn-primary";
+        otpBtn.textContent = t("copy_otp", { code: item.otp_code });
+        otpBtn.addEventListener("click", async () => {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(item.otp_code).catch(() => {});
+          }
+          otpBtn.textContent = t("copied");
+          setTimeout(() => { otpBtn.textContent = t("copy_otp", { code: item.otp_code }); }, 1200);
+        });
+        actions.appendChild(otpBtn);
+      }
+
+      if (item.kind === "link" && item.text) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn btn-sm btn-primary";
+        openBtn.textContent = t("open_link");
+        openBtn.addEventListener("click", async () => {
+          await apiFetch("/api/desktop/items/" + encodeURIComponent(item.item_id) + "/open", { method: "POST" });
+        });
+        actions.appendChild(openBtn);
+      }
 
       if (item.text || item.kind === "image") {
         const copyBtn = document.createElement("button");
@@ -322,15 +392,75 @@
     }
   }
 
+  function renderAuditLog() {
+    const box = $("auditLogList");
+    if (!box) return;
+    const events = (stateData && stateData.audit_log) || [];
+    box.textContent = "";
+    if (!events.length) {
+      const e = document.createElement("div");
+      e.className = "hint";
+      e.textContent = t("audit_empty");
+      box.appendChild(e);
+      return;
+    }
+    for (const ev of events) {
+      const row = document.createElement("div");
+      row.className = "audit-row";
+      const left = document.createElement("span");
+      left.textContent = ev.event + (ev.detail ? " · " + ev.detail : "");
+      const right = document.createElement("span");
+      right.className = "hint";
+      right.textContent = new Date(ev.ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      row.appendChild(left);
+      row.appendChild(right);
+      box.appendChild(row);
+    }
+  }
+
+  function renderFirewallStatus() {
+    const el = $("firewallStatusText");
+    if (!el || !systemData || !systemData.firewall) return;
+    const fw = systemData.firewall;
+    el.textContent = fw.allowed
+      ? t("firewall_ok", { port: fw.port })
+      : t("firewall_warn", { port: fw.port });
+  }
+
+  async function refreshSystemData() {
+    try {
+      systemData = await apiFetch("/api/desktop/system");
+      if (systemData.audit_log) stateData.audit_log = systemData.audit_log;
+      $("contextMenuCheck").checked = !!systemData.context_menu_enabled;
+      $("startupCheck").checked = !!systemData.startup_enabled;
+      renderAuditLog();
+      renderFirewallStatus();
+    } catch (_e) {}
+  }
+
   function populateSettingsModal() {
     const s = stateData.settings;
+    $("historyLimitInput").value = s.clipboard_history_limit;
     $("saveDirInput").value = s.save_dir;
+    $("dateSubfoldersCheck").checked = !!s.date_subfolders;
+    $("autoCopyImagesCheck").checked = !!s.auto_copy_received_images;
+    $("convertHeicCheck").checked = !!s.convert_heic_to_jpg;
+    $("keepHeicCheck").checked = !!s.keep_heic_original;
+    $("autoOpenLinksCheck").checked = !!s.auto_open_links;
     $("uploadLimitInput").value = s.max_upload_mb;
     $("downloadLimitInput").value = s.max_download_mb;
+    $("secretGuardCheck").checked = !!s.smart_secret_guard;
+    $("stripExifCheck").checked = !!s.strip_exif;
     $("blockExecCheck").checked = !!s.block_executables;
+    $("autoClearSelect").value = String(s.auto_clear_minutes || 0);
+    $("pairingGateCheck").checked = !!s.pairing_on_demand;
     $("rememberCheck").checked = !!s.remember_devices;
+    $("useMdnsCheck").checked = !!s.use_mdns_url;
+    $("hotkeysCheck").checked = !!s.global_hotkeys;
     $("settingsStatus").textContent = "";
     renderDevices();
+    renderAuditLog();
+    refreshSystemData();
   }
 
   async function stageFileList(files) {
@@ -362,6 +492,11 @@
         } else if (msg.type === "item_deleted") {
           stateData.items = stateData.items.filter((x) => x.item_id !== msg.item_id);
           renderFeed();
+        } else if (msg.type === "feed_cleared") {
+          stateData.items = [];
+          if (msg.audit_log) stateData.audit_log = msg.audit_log;
+          renderFeed();
+          renderAuditLog();
         } else if (msg.type === "pause_changed") {
           stateData.paused = !!msg.paused;
           renderPause();
@@ -396,6 +531,19 @@
     });
   }
 
+  function setupTabs() {
+    const btns = document.querySelectorAll(".tab-btn");
+    btns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.getAttribute("data-tab");
+        btns.forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".tab-panel").forEach((p) => {
+          p.classList.toggle("hidden", p.id !== "tabPanel_" + tab);
+        });
+      });
+    });
+  }
+
   async function init() {
     const res = await fetch("/static/i18n.json");
     i18nDict = await res.json();
@@ -406,6 +554,7 @@
     applyTheme(stateData.settings.theme);
     applyContrast(stateData.settings.high_contrast);
     applyTranslations();
+    setupTabs();
 
     $("themeBtn").addEventListener("click", async () => {
       const next = stateData.settings.theme === "dark" ? "light" : "dark";
@@ -492,6 +641,11 @@
       }
     });
 
+    $("screenshotBtn").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await apiFetch("/api/desktop/screenshot", { method: "POST" });
+    });
+
     $("dropZone").addEventListener("click", () => $("chooseFilesBtn").click());
     $("desktopFileInput").addEventListener("change", async (e) => {
       if (e.target.files && e.target.files.length) {
@@ -525,6 +679,11 @@
       }
     });
 
+    $("panicWipeBtn").addEventListener("click", async () => {
+      await apiFetch("/api/desktop/panic-wipe", { method: "POST" });
+      $("settingsStatus").textContent = t("panic_wiped");
+    });
+
     $("revokeAllBtn").addEventListener("click", async () => {
       await apiFetch("/api/desktop/devices/revoke-all", { method: "POST" });
       stateData.devices = [];
@@ -532,13 +691,41 @@
       renderHeaderStatus();
     });
 
+    $("contextMenuCheck").addEventListener("change", async (e) => {
+      await apiFetch("/api/desktop/system/integration", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ context_menu_enabled: e.target.checked }),
+      });
+    });
+
+    $("startupCheck").addEventListener("change", async (e) => {
+      await apiFetch("/api/desktop/system/integration", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ startup_enabled: e.target.checked }),
+      });
+    });
+
     $("saveSettingsBtn").addEventListener("click", async () => {
       const payload = {
+        clipboard_history_limit: Number($("historyLimitInput").value),
         save_dir: $("saveDirInput").value.trim(),
+        date_subfolders: $("dateSubfoldersCheck").checked,
+        auto_copy_received_images: $("autoCopyImagesCheck").checked,
+        convert_heic_to_jpg: $("convertHeicCheck").checked,
+        keep_heic_original: $("keepHeicCheck").checked,
+        auto_open_links: $("autoOpenLinksCheck").checked,
         max_upload_mb: Number($("uploadLimitInput").value),
         max_download_mb: Number($("downloadLimitInput").value),
+        smart_secret_guard: $("secretGuardCheck").checked,
+        strip_exif: $("stripExifCheck").checked,
         block_executables: $("blockExecCheck").checked,
+        auto_clear_minutes: Number($("autoClearSelect").value),
+        pairing_on_demand: $("pairingGateCheck").checked,
         remember_devices: $("rememberCheck").checked,
+        use_mdns_url: $("useMdnsCheck").checked,
+        global_hotkeys: $("hotkeysCheck").checked,
       };
       const resSave = await apiFetch("/api/desktop/settings", {
         method: "PATCH",
@@ -546,7 +733,9 @@
         body: JSON.stringify(payload),
       });
       stateData.settings = resSave.settings;
+      stateData.qr = resSave.qr;
       $("settingsStatus").textContent = t("settings_saved");
+      renderQr();
       renderDropSub();
     });
 

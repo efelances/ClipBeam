@@ -14,8 +14,9 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from clipbeam.core.config import SettingsStore, get_app_data_dir
+from clipbeam.core.config import AppSettings, SettingsStore, get_app_data_dir
 from clipbeam.core.network import find_available_port
+from clipbeam.desktop.windows_integration import GlobalHotkeyManager
 from clipbeam.server.app import ClipBeamState, create_app
 
 
@@ -75,26 +76,40 @@ def focus_existing_window(title: str = "ClipBeam") -> bool:
     return False
 
 
+def _post_loopback(data_dir: Path, path: str, payload: dict[str, Any] | None = None) -> bool:
+    runtime_path = data_dir / "runtime.json"
+    if not runtime_path.is_file():
+        return False
+    try:
+        info = json.loads(runtime_path.read_text(encoding="utf-8"))
+        port = int(info["port"])
+        token = str(info["token"])
+        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        headers = {"X-Desktop-Token": token}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=body,
+            method="POST",
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def _signal_existing_instance(data_dir: Path) -> bool:
     """Ask the running instance over loopback HTTP to show and focus its tray/hidden window."""
-    runtime_path = data_dir / "runtime.json"
-    if runtime_path.is_file():
-        try:
-            info = json.loads(runtime_path.read_text(encoding="utf-8"))
-            port = int(info["port"])
-            token = str(info["token"])
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/desktop/focus",
-                data=b"",
-                method="POST",
-                headers={"X-Desktop-Token": token},
-            )
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
-                if resp.status == 200:
-                    return True
-        except Exception:
-            pass
+    if _post_loopback(data_dir, "/api/desktop/focus"):
+        return True
     return focus_existing_window("ClipBeam")
+
+
+def send_files_to_running_instance(data_dir: Path, paths: list[str]) -> bool:
+    """Ask an already-running ClipBeam instance to stage files for paired phones."""
+    return _post_loopback(data_dir, "/api/desktop/files/stage", {"paths": paths})
 
 
 def _ensure_std_streams() -> None:
@@ -103,6 +118,14 @@ def _ensure_std_streams() -> None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def _resolve_app_command(data_dir: Path) -> tuple[str, str]:
+    if getattr(sys, "frozen", False):
+        exe = str(Path(sys.executable))
+        ico = data_dir / "clipbeam.ico"
+        return f'"{exe}"', str(ico) if ico.is_file() else exe
+    return f'"{sys.executable}" -m clipbeam', ""
 
 
 def create_tray_icon_image(size: int = 64) -> Image.Image:
@@ -197,14 +220,21 @@ def _start_uvicorn_thread(app: Any, port: int) -> tuple[Any, threading.Thread]:
     return server, thread
 
 
-def run_desktop(port_override: int | None = None) -> int:
+def run_desktop(
+    port_override: int | None = None,
+    minimized: bool = False,
+    initial_files: list[str] | None = None,
+) -> int:
     """Launch ClipBeam desktop window with system tray and local encrypted server."""
     _ensure_std_streams()
     data_dir = get_app_data_dir()
 
     guard = SingleInstanceGuard()
     if not guard.acquire():
-        _signal_existing_instance(data_dir)
+        if initial_files:
+            send_files_to_running_instance(data_dir, initial_files)
+        else:
+            _signal_existing_instance(data_dir)
         return 0
 
     import pystray  # type: ignore[import-untyped]
@@ -221,6 +251,7 @@ def run_desktop(port_override: int | None = None) -> int:
     quitting = {"value": False}
     notified_tray = {"value": False}
     window_holder: dict[str, Any] = {"win": None}
+    hotkey_holder: dict[str, GlobalHotkeyManager | None] = {"mgr": None}
     runtime_path = data_dir / "runtime.json"
 
     def show_window(_icon=None, _item=None) -> None:
@@ -240,11 +271,25 @@ def run_desktop(port_override: int | None = None) -> int:
             except Exception:
                 pass
 
+    app_cmd, app_icon = _resolve_app_command(data_dir)
+
+    def on_settings_updated(updated: AppSettings) -> None:
+        mgr = hotkey_holder.get("mgr")
+        if mgr is None:
+            return
+        if updated.global_hotkeys:
+            mgr.start()
+        else:
+            mgr.stop()
+
     state = ClipBeamState(
         data_dir=data_dir,
         port=port,
         on_pause_changed=on_pause_changed,
         on_focus_window=show_window,
+        on_settings_updated=on_settings_updated,
+        app_command=app_cmd,
+        app_icon_path=app_icon,
     )
     app = create_app(state)
     server, _server_thread = _start_uvicorn_thread(app, port)
@@ -259,6 +304,9 @@ def run_desktop(port_override: int | None = None) -> int:
     except Exception:
         pass
 
+    if initial_files:
+        _post_loopback(data_dir, "/api/desktop/files/stage", {"paths": initial_files})
+
     js_api = DesktopJsApi()
     url = f"http://127.0.0.1:{port}/desktop?t={state.desktop_token}"
     bg_color = "#161513" if state.settings.theme == "dark" else "#F7F5F0"
@@ -268,6 +316,7 @@ def run_desktop(port_override: int | None = None) -> int:
         width=460,
         height=680,
         min_size=(400, 560),
+        hidden=minimized,
         background_color=bg_color,
         js_api=js_api,
     )
@@ -279,6 +328,17 @@ def run_desktop(port_override: int | None = None) -> int:
         state.ws_hub.dispatch_desktop_event({"type": "pause_changed", "paused": paused})
         state.ws_hub.dispatch_mobile_event({"type": "pause_changed", "paused": paused})
         on_pause_changed(paused)
+
+    def take_screenshot(_icon=None, _item=None) -> None:
+        try:
+            state.capture_and_stage_screenshot()
+        except Exception:
+            pass
+
+    hotkey_mgr = GlobalHotkeyManager(on_toggle_pause=toggle_pause, on_screenshot=take_screenshot)
+    hotkey_holder["mgr"] = hotkey_mgr
+    if state.settings.global_hotkeys:
+        hotkey_mgr.start()
 
     def show_qr(_icon=None, _item=None) -> None:
         show_window()
@@ -314,7 +374,6 @@ def run_desktop(port_override: int | None = None) -> int:
     def on_closing() -> bool:
         if quitting["value"]:
             return True
-        # Defer hide/notify outside WinForms FormClosing handler so UI never stalls
         t = threading.Timer(0.02, _hide_to_tray)
         t.daemon = True
         t.start()
@@ -328,6 +387,7 @@ def run_desktop(port_override: int | None = None) -> int:
             lambda _item: "Hassas Pano: Duraklatıldı (Devam Et)" if state.clipboard.paused else "Hassas Pano Duraklat",
             toggle_pause,
         ),
+        pystray.MenuItem("Ekran Görüntüsü Gönder", take_screenshot),
         pystray.MenuItem("QR Kodu Göster", show_qr),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Çıkış", quit_app),
@@ -340,6 +400,7 @@ def run_desktop(port_override: int | None = None) -> int:
         webview.start()
     finally:
         quitting["value"] = True
+        hotkey_mgr.stop()
         try:
             runtime_path.unlink(missing_ok=True)
         except Exception:

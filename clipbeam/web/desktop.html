@@ -15,14 +15,6 @@
       </div>
       <div class="topbar-controls">
         <span id="connPill" class="pill"><span class="dot"></span><span id="connText"></span></span>
-        <select id="langSelect" class="select btn-sm" style="width:auto" aria-label="Language">
-          <option value="en">EN</option>
-          <option value="tr">TR</option>
-          <option value="de">DE</option>
-          <option value="es">ES</option>
-        </select>
-        <button id="themeBtn" class="btn btn-sm" type="button">Light</button>
-        <button id="contrastBtn" class="btn btn-sm" type="button" data-i18n="contrast_toggle">High Contrast</button>
         <button id="settingsBtn" class="btn btn-sm" type="button" data-i18n="settings">Settings</button>
       </div>
     </header>
@@ -43,6 +35,7 @@
           <button id="toggleQrBtn" class="btn btn-sm" type="button" data-i18n="hide_qr">Hide QR</button>
         </div>
       </div>
+      <div id="qrInactiveHint" class="hint hidden" data-i18n="qr_hidden_hint"></div>
       <div id="qrBody">
         <div class="qr-grid">
           <div id="qrBox" class="qr-box"></div>
@@ -51,10 +44,6 @@
             <div id="pinDisplay" class="pin-display">------</div>
             <div id="expiryText" class="hint"></div>
             <div id="urlText" class="hint" style="word-break:break-all;font-size:11px"></div>
-            <div id="nicRow" class="field hidden">
-              <label for="nicSelect" data-i18n="network_label"></label>
-              <select id="nicSelect" class="select"></select>
-            </div>
           </div>
         </div>
         <div class="hint" style="margin-top:8px" data-i18n="firewall_hint"></div>
@@ -65,7 +54,10 @@
       <div id="dropZone" class="drop-zone" tabindex="0">
         <strong data-i18n="drop_title"></strong>
         <span id="dropSub" class="hint"></span>
-        <button id="chooseFilesBtn" class="btn btn-primary btn-sm" type="button" data-i18n="choose_files"></button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+          <button id="chooseFilesBtn" class="btn btn-primary btn-sm" type="button" data-i18n="choose_files"></button>
+          <button id="screenshotBtn" class="btn btn-sm" type="button" data-i18n="send_screenshot"></button>
+        </div>
         <input id="desktopFileInput" type="file" multiple class="hidden">
       </div>
     </section>
@@ -87,41 +79,146 @@
         <button id="closeSettingsBtn" class="btn btn-sm" type="button" data-i18n="close"></button>
       </div>
 
-      <div class="field">
-        <div class="row">
-          <label data-i18n="devices_section"></label>
-          <button id="revokeAllBtn" class="btn btn-sm btn-danger" type="button" data-i18n="revoke_all"></button>
+      <div class="tabs" role="tablist">
+        <button class="tab-btn active" type="button" data-tab="appearance" data-i18n="tab_appearance"></button>
+        <button class="tab-btn" type="button" data-tab="transfer" data-i18n="tab_transfer"></button>
+        <button class="tab-btn" type="button" data-tab="privacy" data-i18n="tab_privacy"></button>
+        <button class="tab-btn" type="button" data-tab="system" data-i18n="tab_system"></button>
+      </div>
+
+      <div id="tabPanel_appearance" class="tab-panel">
+        <div class="field">
+          <label for="langSelect" data-i18n="language_label"></label>
+          <select id="langSelect" class="select">
+            <option value="en">English (EN)</option>
+            <option value="tr">Türkçe (TR)</option>
+            <option value="de">Deutsch (DE)</option>
+            <option value="es">Español (ES)</option>
+          </select>
         </div>
-        <div id="devicesList" class="feed-list"></div>
-      </div>
-
-      <div class="field">
-        <label for="saveDirInput" data-i18n="save_dir_label"></label>
         <div class="row">
-          <input id="saveDirInput" class="input" type="text">
-          <button id="browseFolderBtn" class="btn btn-sm" type="button" data-i18n="browse"></button>
+          <span data-i18n="theme_label" style="font-weight:600;font-size:12px"></span>
+          <button id="themeBtn" class="btn btn-sm" type="button"></button>
+        </div>
+        <div class="row">
+          <span data-i18n="contrast_toggle" style="font-weight:600;font-size:12px"></span>
+          <button id="contrastBtn" class="btn btn-sm" type="button" data-i18n="contrast_toggle"></button>
+        </div>
+        <div class="field">
+          <label for="historyLimitInput" data-i18n="history_limit_label"></label>
+          <input id="historyLimitInput" class="input" type="number" min="5" max="100">
         </div>
       </div>
 
-      <div class="field">
-        <label for="uploadLimitInput" data-i18n="upload_limit_label"></label>
-        <input id="uploadLimitInput" class="input" type="number" min="10" max="2000">
+      <div id="tabPanel_transfer" class="tab-panel hidden">
+        <div class="field">
+          <label for="saveDirInput" data-i18n="save_dir_label"></label>
+          <div class="row">
+            <input id="saveDirInput" class="input" type="text">
+            <button id="browseFolderBtn" class="btn btn-sm" type="button" data-i18n="browse"></button>
+          </div>
+        </div>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="dateSubfoldersCheck" type="checkbox">
+          <span data-i18n="date_subfolders_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="autoCopyImagesCheck" type="checkbox">
+          <span data-i18n="auto_copy_images_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="convertHeicCheck" type="checkbox">
+          <span data-i18n="convert_heic_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="keepHeicCheck" type="checkbox">
+          <span data-i18n="keep_heic_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="autoOpenLinksCheck" type="checkbox">
+          <span data-i18n="auto_open_links_label"></span>
+        </label>
+        <div class="field">
+          <label for="uploadLimitInput" data-i18n="upload_limit_label"></label>
+          <input id="uploadLimitInput" class="input" type="number" min="10" max="2000">
+        </div>
+        <div class="field">
+          <label for="downloadLimitInput" data-i18n="download_limit_label"></label>
+          <input id="downloadLimitInput" class="input" type="number" min="10" max="150">
+        </div>
       </div>
 
-      <div class="field">
-        <label for="downloadLimitInput" data-i18n="download_limit_label"></label>
-        <input id="downloadLimitInput" class="input" type="number" min="10" max="150">
+      <div id="tabPanel_privacy" class="tab-panel hidden">
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="secretGuardCheck" type="checkbox">
+          <span data-i18n="secret_guard_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="stripExifCheck" type="checkbox">
+          <span data-i18n="strip_exif_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="blockExecCheck" type="checkbox">
+          <span data-i18n="block_exec_label"></span>
+        </label>
+        <div class="field">
+          <label for="autoClearSelect" data-i18n="auto_clear_label"></label>
+          <select id="autoClearSelect" class="select">
+            <option value="0" data-i18n="auto_clear_off">Off</option>
+            <option value="5">5 min</option>
+            <option value="15">15 min</option>
+            <option value="30">30 min</option>
+            <option value="60">60 min</option>
+          </select>
+        </div>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="pairingGateCheck" type="checkbox">
+          <span data-i18n="pairing_gate_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="rememberCheck" type="checkbox">
+          <span data-i18n="remember_label"></span>
+        </label>
+        <button id="panicWipeBtn" class="btn btn-danger" type="button" data-i18n="panic_wipe_btn"></button>
+        <div class="field">
+          <label data-i18n="audit_log_title"></label>
+          <div id="auditLogList" class="audit-list"></div>
+        </div>
       </div>
 
-      <label class="row" style="justify-content:flex-start;cursor:pointer">
-        <input id="blockExecCheck" type="checkbox">
-        <span data-i18n="block_exec_label"></span>
-      </label>
-
-      <label class="row" style="justify-content:flex-start;cursor:pointer">
-        <input id="rememberCheck" type="checkbox">
-        <span data-i18n="remember_label"></span>
-      </label>
+      <div id="tabPanel_system" class="tab-panel hidden">
+        <div class="field">
+          <div class="row">
+            <label data-i18n="devices_section"></label>
+            <button id="revokeAllBtn" class="btn btn-sm btn-danger" type="button" data-i18n="revoke_all"></button>
+          </div>
+          <div id="devicesList" class="feed-list"></div>
+        </div>
+        <div id="nicRow" class="field hidden">
+          <label for="nicSelect" data-i18n="network_label"></label>
+          <select id="nicSelect" class="select"></select>
+        </div>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="useMdnsCheck" type="checkbox">
+          <span id="useMdnsLabel"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="contextMenuCheck" type="checkbox">
+          <span data-i18n="context_menu_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="startupCheck" type="checkbox">
+          <span data-i18n="startup_label"></span>
+        </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="hotkeysCheck" type="checkbox">
+          <span data-i18n="hotkeys_label"></span>
+        </label>
+        <div class="field">
+          <label data-i18n="firewall_status_label"></label>
+          <div id="firewallStatusText" class="hint"></div>
+        </div>
+      </div>
 
       <div class="row">
         <span id="settingsStatus" class="hint"></span>

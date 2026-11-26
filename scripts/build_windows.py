@@ -96,6 +96,8 @@ def build_and_install(install: bool) -> Path:
         "pystray._win32",
         "--hidden-import",
         "win32timezone",
+        "--collect-all",
+        "pillow_heif",
         str(entry_script),
     ]
     subprocess.run(cmd, check=True)

@@ -19,15 +19,7 @@
       </div>
       <div class="topbar-controls">
         <span id="mobileConnPill" class="pill"><span class="dot"></span><span id="mobileConnText"></span></span>
-        <select id="mobileLangSelect" class="select btn-sm" style="width:auto" aria-label="Language">
-          <option value="en">EN</option>
-          <option value="tr">TR</option>
-          <option value="de">DE</option>
-          <option value="es">ES</option>
-        </select>
-        <button id="mobileThemeBtn" class="btn btn-sm" type="button">Light</button>
-        <button id="mobileContrastBtn" class="btn btn-sm" type="button" data-i18n="contrast_toggle"></button>
-        <button id="disconnectBtn" class="btn btn-sm hidden" type="button" data-i18n="disconnect_btn"></button>
+        <button id="mobileSettingsBtn" class="btn btn-sm" type="button" data-i18n="settings"></button>
       </div>
     </header>
 
@@ -52,8 +44,13 @@
 
       <section class="card">
         <button id="pickPhotosBtn" class="btn btn-primary btn-lg" type="button" data-i18n="send_files_btn"></button>
+        <div class="action-grid">
+          <button id="cameraSnapBtn" class="btn" type="button" data-i18n="camera_snap_btn"></button>
+          <button id="openSigBtn" class="btn" type="button" data-i18n="signature_btn"></button>
+        </div>
         <div class="hint" style="text-align:center" data-i18n="send_files_sub"></div>
         <input id="mobileFileInput" type="file" multiple class="hidden">
+        <input id="mobileCameraInput" type="file" accept="image/*" capture="environment" class="hidden">
 
         <div class="field" style="margin-top:4px">
           <label for="textInput" data-i18n="send_text_label"></label>
@@ -74,6 +71,51 @@
         <div id="mobileFeedEmpty" class="hint" data-i18n="feed_empty"></div>
         <div id="mobileFeedList" class="feed-list"></div>
       </section>
+    </div>
+  </div>
+
+  <div id="sigModal" class="modal-backdrop hidden">
+    <div class="card modal-card">
+      <div class="row">
+        <strong data-i18n="signature_title"></strong>
+        <button id="closeSigBtn" class="btn btn-sm" type="button" data-i18n="close"></button>
+      </div>
+      <div class="hint" data-i18n="signature_hint"></div>
+      <canvas id="sigCanvas" class="sig-canvas"></canvas>
+      <div class="row">
+        <div style="display:flex;gap:6px">
+          <button id="sigUndoBtn" class="btn btn-sm" type="button" data-i18n="sig_undo"></button>
+          <button id="sigClearBtn" class="btn btn-sm" type="button" data-i18n="sig_clear"></button>
+        </div>
+        <button id="sigSendBtn" class="btn btn-primary" type="button" data-i18n="sig_send"></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="mobileSettingsModal" class="modal-backdrop hidden">
+    <div class="card modal-card">
+      <div class="row">
+        <strong data-i18n="settings_title"></strong>
+        <button id="closeMobileSettingsBtn" class="btn btn-sm" type="button" data-i18n="close"></button>
+      </div>
+      <div class="field">
+        <label for="mobileLangSelect" data-i18n="language_label"></label>
+        <select id="mobileLangSelect" class="select">
+          <option value="en">English (EN)</option>
+          <option value="tr">Türkçe (TR)</option>
+          <option value="de">Deutsch (DE)</option>
+          <option value="es">Español (ES)</option>
+        </select>
+      </div>
+      <div class="row">
+        <span data-i18n="theme_label" style="font-weight:600;font-size:12px"></span>
+        <button id="mobileThemeBtn" class="btn btn-sm" type="button"></button>
+      </div>
+      <div class="row">
+        <span data-i18n="contrast_toggle" style="font-weight:600;font-size:12px"></span>
+        <button id="mobileContrastBtn" class="btn btn-sm" type="button" data-i18n="contrast_toggle"></button>
+      </div>
+      <button id="disconnectBtn" class="btn btn-danger hidden" type="button" data-i18n="disconnect_btn"></button>
     </div>
   </div>
 

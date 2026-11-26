@@ -5,7 +5,12 @@ from __future__ import annotations
 import subprocess
 import sys
 
-from clipbeam.desktop.app import DesktopJsApi, SingleInstanceGuard, create_tray_icon_image
+from clipbeam.desktop.app import (
+    DesktopJsApi,
+    SingleInstanceGuard,
+    create_tray_icon_image,
+    send_files_to_running_instance,
+)
 
 
 def test_desktop_js_api_exposes_no_window_attribute():
@@ -13,6 +18,10 @@ def test_desktop_js_api_exposes_no_window_attribute():
     assert not hasattr(api, "window")
     public_attrs = sorted(a for a in dir(api) if not a.startswith("_"))
     assert public_attrs == ["open_folder", "pick_files", "pick_folder"]
+
+
+def test_send_files_missing_runtime_returns_false(tmp_path):
+    assert send_files_to_running_instance(tmp_path, [str(tmp_path / "a.txt")]) is False
 
 
 def test_tray_icon_image_dimensions():

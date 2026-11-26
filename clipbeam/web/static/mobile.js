@@ -1,4 +1,4 @@
-/* ClipBeam Mobile Web Client (iOS Safari + Android Chrome, plain HTTP + E2EE ChaCha20-Poly1305) */
+/* ClipBeam Mobile Web Client (iOS Safari + Android Chrome, E2EE ChaCha20-Poly1305) */
 (function () {
   "use strict";
 
@@ -22,6 +22,11 @@
   let pongTimeoutTimer = null;
   let wakeLockSentinel = null;
   const activeQueues = new Map();
+
+  // Signature pad state
+  let sigStrokes = [];
+  let sigCurrentStroke = null;
+  let sigDrawing = false;
 
   function $(id) {
     return document.getElementById(id);
@@ -277,7 +282,6 @@
   }
 
   function copyTextRobust(text) {
-    // Fallback works synchronously on plain HTTP in iOS Safari & Android Chrome
     function legacyCopy() {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -464,10 +468,31 @@
       const actions = document.createElement("div");
       actions.className = "feed-actions";
 
+      if (item.otp_code) {
+        const otpBtn = document.createElement("button");
+        otpBtn.type = "button";
+        otpBtn.className = "btn btn-sm btn-primary";
+        otpBtn.textContent = t("copy_otp", { code: item.otp_code });
+        otpBtn.addEventListener("click", () => {
+          copyTextRobust(item.otp_code);
+          otpBtn.textContent = t("copied");
+          setTimeout(() => { otpBtn.textContent = t("copy_otp", { code: item.otp_code }); }, 1200);
+        });
+        actions.appendChild(otpBtn);
+      }
+
+      if (item.phone_number) {
+        const callLink = document.createElement("a");
+        callLink.className = "btn btn-sm btn-primary";
+        callLink.href = "tel:" + item.phone_number;
+        callLink.textContent = t("call_phone");
+        actions.appendChild(callLink);
+      }
+
       if (item.text) {
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
-        copyBtn.className = "btn btn-sm btn-primary";
+        copyBtn.className = "btn btn-sm" + (item.otp_code || item.phone_number ? "" : " btn-primary");
         copyBtn.textContent = t("copy");
         copyBtn.addEventListener("click", () => {
           copyTextRobust(item.text);
@@ -616,6 +641,99 @@
     }
   }
 
+  // ---- Transparent Signature Pad ----
+  function redrawSigCanvas() {
+    const canvas = $("sigCanvas");
+    const ctx = canvas.getContext("2d");
+    const dpr = window.devicePixelRatio || 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.scale(dpr, dpr);
+    ctx.strokeStyle = "#111111";
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (const stroke of sigStrokes) {
+      if (!stroke.length) continue;
+      ctx.beginPath();
+      ctx.moveTo(stroke[0].x, stroke[0].y);
+      for (let i = 1; i < stroke.length; i++) {
+        ctx.lineTo(stroke[i].x, stroke[i].y);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function resizeSigCanvas() {
+    const canvas = $("sigCanvas");
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(260, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(180, Math.floor(rect.height * dpr));
+    redrawSigCanvas();
+  }
+
+  function setupSignaturePad() {
+    const canvas = $("sigCanvas");
+    function ptFromEvent(ev) {
+      const rect = canvas.getBoundingClientRect();
+      return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+    }
+
+    canvas.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      canvas.setPointerCapture(ev.pointerId);
+      sigDrawing = true;
+      sigCurrentStroke = [ptFromEvent(ev)];
+      sigStrokes.push(sigCurrentStroke);
+      redrawSigCanvas();
+    });
+    canvas.addEventListener("pointermove", (ev) => {
+      if (!sigDrawing || !sigCurrentStroke) return;
+      ev.preventDefault();
+      sigCurrentStroke.push(ptFromEvent(ev));
+      redrawSigCanvas();
+    });
+    function endStroke() {
+      sigDrawing = false;
+      sigCurrentStroke = null;
+    }
+    canvas.addEventListener("pointerup", endStroke);
+    canvas.addEventListener("pointercancel", endStroke);
+
+    $("openSigBtn").addEventListener("click", () => {
+      $("sigModal").classList.remove("hidden");
+      resizeSigCanvas();
+    });
+    $("closeSigBtn").addEventListener("click", () => $("sigModal").classList.add("hidden"));
+    $("sigClearBtn").addEventListener("click", () => {
+      sigStrokes = [];
+      redrawSigCanvas();
+    });
+    $("sigUndoBtn").addEventListener("click", () => {
+      sigStrokes.pop();
+      redrawSigCanvas();
+    });
+    $("sigSendBtn").addEventListener("click", async () => {
+      if (!sigStrokes.length || !session) return;
+      const dataUrl = canvas.toDataURL("image/png");
+      const pngB64 = dataUrl.split(",")[1];
+      const resImg = await apiEncryptedPostJson(
+        "/api/v1/clipboard/image",
+        session.deviceId + "|clip_image",
+        session.deviceId + "|clip_image_res",
+        { filename: "signature_" + Date.now() + ".png", png_b64: pngB64, save_to_disk: true }
+      );
+      if (resImg.item) {
+        items = [resImg.item].concat(items.filter((x) => x.item_id !== resImg.item.item_id));
+        renderFeed();
+      }
+      sigStrokes = [];
+      redrawSigCanvas();
+      $("sigModal").classList.add("hidden");
+    });
+  }
+
   async function loadBootstrap() {
     const pt = await apiEncryptedGet("/api/v1/bootstrap", session.deviceId + "|bootstrap");
     const data = JSON.parse(C.utf8Decode(pt));
@@ -704,6 +822,9 @@
           renderFeed();
         } else if (msg.type === "item_deleted") {
           items = items.filter((x) => x.item_id !== msg.item_id);
+          renderFeed();
+        } else if (msg.type === "feed_cleared") {
+          items = [];
           renderFeed();
         } else if (msg.type === "pause_changed") {
           pcPaused = !!msg.paused;
@@ -816,6 +937,10 @@
     applyTheme(savedTheme || "dark");
     applyContrast(window.localStorage.getItem("clipbeam_contrast") === "1");
     applyTranslations();
+    setupSignaturePad();
+
+    $("mobileSettingsBtn").addEventListener("click", () => $("mobileSettingsModal").classList.remove("hidden"));
+    $("closeMobileSettingsBtn").addEventListener("click", () => $("mobileSettingsModal").classList.add("hidden"));
 
     $("mobileThemeBtn").addEventListener("click", () => {
       applyTheme(currentTheme === "dark" ? "light" : "dark");
@@ -842,17 +967,22 @@
         await fetch(path, { method: "POST", headers: signedHeaders("POST", path, new Uint8Array(0)) }).catch(() => {});
       }
       clearSession();
+      $("mobileSettingsModal").classList.add("hidden");
       showPairView("");
     });
 
     $("pickPhotosBtn").addEventListener("click", () => $("mobileFileInput").click());
-    $("mobileFileInput").addEventListener("change", async (e) => {
+    $("cameraSnapBtn").addEventListener("click", () => $("mobileCameraInput").click());
+
+    async function handleFileSelection(e) {
       if (e.target.files && e.target.files.length) {
         const files = Array.from(e.target.files);
         e.target.value = "";
         await uploadFilesSequential(files);
       }
-    });
+    }
+    $("mobileFileInput").addEventListener("change", handleFileSelection);
+    $("mobileCameraInput").addEventListener("change", handleFileSelection);
 
     $("sendTextBtn").addEventListener("click", async () => {
       const val = $("textInput").value;
