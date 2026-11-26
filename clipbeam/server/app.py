@@ -1,0 +1,770 @@
+"""FastAPI application wiring pairing, encrypted mobile API, and loopback desktop API."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import mimetypes
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Callable
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from urllib.parse import unquote
+
+from clipbeam.core.clipboard_sync import ClipboardItem, ClipboardOSAdapter, ClipboardService
+from clipbeam.core.config import AppSettings, SettingsStore, get_app_data_dir
+from clipbeam.core.crypto_pair import (
+    DIR_PC_TO_PHONE,
+    DIR_PHONE_TO_PC,
+    CryptoError,
+    PairingError,
+    PairingManager,
+    TrustedDevice,
+    aead_decrypt,
+    aead_encrypt,
+    b64url_decode,
+    b64url_encode,
+)
+from clipbeam.core.file_transfer import (
+    CHUNK_SIZE,
+    DownloadRegistry,
+    TransferPolicyError,
+    UploadManager,
+    sanitize_filename,
+)
+from clipbeam.core.network import generate_qr_svg, list_lan_interfaces, pick_lan_ip
+from clipbeam.server.ws_hub import WebSocketHub
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+
+def get_web_dir() -> Path:
+    """Resolve clipbeam/web directory both in source checkout and PyInstaller _MEIPASS."""
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+    return base / "clipbeam" / "web"
+
+
+class ChallengeRequest(BaseModel):
+    pair_id: str
+
+
+class CompletePairingRequest(BaseModel):
+    pair_id: str
+    challenge_id: str
+    client_nonce: str
+    client_proof: str
+    device_name: str = "Phone"
+
+
+class PauseRequest(BaseModel):
+    paused: bool
+
+
+class StagePathsRequest(BaseModel):
+    paths: list[str]
+
+
+class SettingsPatchRequest(BaseModel):
+    save_dir: str | None = None
+    max_upload_mb: int | None = None
+    max_download_mb: int | None = None
+    block_executables: bool | None = None
+    remember_devices: bool | None = None
+    language: str | None = None
+    high_contrast: bool | None = None
+    preferred_ip: str | None = None
+
+
+class ClipBeamState:
+    """Shared runtime container for ClipBeam server, security, and transfer services."""
+
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        clipboard_adapter: ClipboardOSAdapter | None = None,
+        port: int = 47831,
+        lan_ip: str | None = None,
+        desktop_token: str | None = None,
+        on_pause_changed: Callable[[bool], None] | None = None,
+        on_request_show_qr: Callable[[], None] | None = None,
+    ) -> None:
+        self.data_dir = Path(data_dir) if data_dir is not None else get_app_data_dir()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.staged_dir = self.data_dir / "staged"
+        self.staged_dir.mkdir(parents=True, exist_ok=True)
+
+        self.settings_store = SettingsStore(self.data_dir)
+        self.settings = self.settings_store.load()
+        self.port = port
+        self.lan_ip = lan_ip or pick_lan_ip(self.settings.preferred_ip)
+        self.pc_name = socket.gethostname() or "Windows PC"
+        self.desktop_token = desktop_token or secrets.token_hex(32)
+
+        self.pairing = PairingManager(self.data_dir)
+        self.clipboard = ClipboardService(
+            adapter=clipboard_adapter,
+            history_limit=self.settings.clipboard_history_limit,
+        )
+        self.uploads = UploadManager()
+        self.downloads = DownloadRegistry()
+        self.ws_hub = WebSocketHub(self.pairing)
+        self.on_pause_changed = on_pause_changed
+        self.on_request_show_qr = on_request_show_qr
+
+        self._state_lock = threading.RLock()
+        self._tx_counter = 0
+        self._tx_lock = threading.Lock()
+
+        self.clipboard.add_listener(self._on_clipboard_item)
+        # Create initial pairing session ready for immediate QR display
+        self.pairing.create_pairing_session()
+
+    def next_counter(self) -> int:
+        with self._tx_lock:
+            self._tx_counter += 1
+            return self._tx_counter
+
+    def _on_clipboard_item(self, item: ClipboardItem) -> None:
+        self.ws_hub.dispatch_item_added(item.model_dump(), item.owner_device_id)
+
+    def current_qr_info(self) -> dict[str, Any]:
+        session = self.pairing.get_active_pairing()
+        if session is None:
+            return {
+                "active": False,
+                "pair_id": None,
+                "pin": None,
+                "expires_at": None,
+                "url": None,
+                "svg": None,
+            }
+        url = self.pairing.build_qr_url(self.lan_ip, self.port, session)
+        return {
+            "active": True,
+            "pair_id": session.pair_id,
+            "pin": session.pin,
+            "expires_at": session.expires_at,
+            "url": url,
+            "svg": generate_qr_svg(url),
+        }
+
+    def shutdown_cleanup(self) -> None:
+        self.clipboard.stop()
+        self.uploads.cleanup_all()
+        self.pairing.purge_non_persistent()
+        shutil.rmtree(self.staged_dir, ignore_errors=True)
+
+
+def _client_host(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
+def _require_loopback(request: Request) -> None:
+    if _client_host(request) not in LOOPBACK_HOSTS:
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN_ORIGIN"})
+
+
+def _verify_desktop_token(request: Request, state: ClipBeamState) -> None:
+    _require_loopback(request)
+    token = request.headers.get("X-Desktop-Token", "")
+    if not token or not secrets.compare_digest(token, state.desktop_token):
+        raise HTTPException(status_code=403, detail={"code": "INVALID_DESKTOP_TOKEN"})
+
+
+def _encrypt_json_response(device: TrustedDevice, state: ClipBeamState, aad_label: str, data: Any) -> Response:
+    raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    blob = aead_encrypt(
+        device.session_key,
+        DIR_PC_TO_PHONE,
+        state.next_counter(),
+        raw,
+        aad_label.encode("utf-8"),
+    )
+    return Response(content=blob, media_type="application/octet-stream")
+
+
+def _decrypt_json_body(device: TrustedDevice, body: bytes, aad_label: str) -> dict[str, Any]:
+    try:
+        pt, _ = aead_decrypt(device.session_key, body, DIR_PHONE_TO_PC, aad_label.encode("utf-8"))
+        parsed = json.loads(pt.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object")
+        return parsed
+    except (CryptoError, UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail={"code": "DECRYPT_FAILED"}) from exc
+
+
+def create_app(state: ClipBeamState) -> FastAPI:
+    """Create configured FastAPI app bound to ClipBeamState."""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        state.ws_hub.bind_loop(asyncio.get_running_loop())
+        yield
+
+    app = FastAPI(title="ClipBeam", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    web_dir = get_web_dir()
+    static_dir = web_dir / "static"
+    if static_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    @app.exception_handler(PairingError)
+    async def _pairing_exc_handler(_req: Request, exc: PairingError):
+        return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "detail": str(exc)})
+
+    @app.exception_handler(TransferPolicyError)
+    async def _transfer_exc_handler(_req: Request, exc: TransferPolicyError):
+        return JSONResponse(status_code=exc.status_code, content={"code": exc.code, "detail": str(exc)})
+
+    async def require_device(request: Request) -> tuple[TrustedDevice, bytes]:
+        body = await request.body()
+        body_hash = hashlib.sha256(body).hexdigest()
+        device = state.pairing.verify_request_auth(
+            device_id=request.headers.get("X-Device-Id", ""),
+            method=request.method,
+            path=request.url.path,
+            timestamp=request.headers.get("X-Timestamp", ""),
+            nonce=request.headers.get("X-Nonce", ""),
+            body_sha256_hex=body_hash,
+            auth_hex=request.headers.get("X-Auth", ""),
+            client_ip=_client_host(request),
+        )
+        return device, body
+
+    def require_desktop(request: Request) -> None:
+        _verify_desktop_token(request, state)
+
+    # ---------------- HTML & PWA Manifest ----------------
+
+    @app.get("/m", response_class=HTMLResponse)
+    async def mobile_page():
+        path = web_dir / "mobile.html"
+        if not path.is_file():
+            return HTMLResponse("<h1>ClipBeam Mobile UI</h1>")
+        return FileResponse(path, media_type="text/html")
+
+    @app.get("/desktop", response_class=HTMLResponse)
+    async def desktop_page(request: Request, t: str = ""):
+        _require_loopback(request)
+        if not t or not secrets.compare_digest(t, state.desktop_token):
+            raise HTTPException(status_code=403, detail={"code": "INVALID_DESKTOP_TOKEN"})
+        path = web_dir / "desktop.html"
+        if not path.is_file():
+            return HTMLResponse("<h1>ClipBeam Desktop UI</h1>")
+        return FileResponse(path, media_type="text/html")
+
+    @app.get("/manifest.webmanifest")
+    async def web_manifest():
+        manifest = {
+            "name": "ClipBeam",
+            "short_name": "ClipBeam",
+            "start_url": "/m",
+            "display": "browser",
+            "background_color": "#F7F5F0",
+            "theme_color": "#245C46",
+            "icons": [
+                {
+                    "src": "/static/icon.svg",
+                    "sizes": "any",
+                    "type": "image/svg+xml",
+                }
+            ],
+        }
+        return JSONResponse(manifest, media_type="application/manifest+json")
+
+    # ---------------- Pairing Endpoints ----------------
+
+    @app.post("/api/pair/challenge")
+    async def pair_challenge(req: ChallengeRequest, request: Request):
+        cid, server_nonce = state.pairing.issue_challenge(req.pair_id, _client_host(request))
+        return {
+            "challenge_id": cid,
+            "server_nonce": b64url_encode(server_nonce),
+        }
+
+    @app.post("/api/pair/complete")
+    async def pair_complete(req: CompletePairingRequest, request: Request):
+        try:
+            client_nonce = b64url_decode(req.client_nonce)
+            client_proof = b64url_decode(req.client_proof)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail={"code": "BAD_ENCODING"}) from exc
+
+        remember = bool(state.settings.remember_devices)
+        device, server_proof = state.pairing.complete_pairing(
+            pair_id=req.pair_id,
+            challenge_id=req.challenge_id,
+            client_nonce=client_nonce,
+            client_proof=client_proof,
+            device_name=req.device_name,
+            client_ip=_client_host(request),
+            remember_allowed=remember,
+        )
+        state.ws_hub.dispatch_desktop_event(
+            {
+                "type": "pairing_updated",
+                "qr": state.current_qr_info(),
+                "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids()),
+            }
+        )
+        return {
+            "device_id": device.device_id,
+            "server_proof": b64url_encode(server_proof),
+            "remember_allowed": remember,
+            "pc_name": state.pc_name,
+        }
+
+    # ---------------- Mobile Encrypted API (/api/v1/*) ----------------
+
+    @app.get("/api/v1/bootstrap")
+    async def mobile_bootstrap(auth: tuple[TrustedDevice, bytes] = Depends(require_device)):
+        device, _ = auth
+        items = [it.model_dump() for it in state.clipboard.history.list_for_device(device.device_id)]
+        payload = {
+            "pc_name": state.pc_name,
+            "paused": state.clipboard.paused,
+            "settings": {
+                "max_upload_mb": state.settings.max_upload_mb,
+                "max_download_mb": state.settings.max_download_mb,
+                "block_executables": state.settings.block_executables,
+                "remember_devices": state.settings.remember_devices,
+            },
+            "items": items,
+        }
+        return _encrypt_json_response(device, state, f"{device.device_id}|bootstrap", payload)
+
+    @app.post("/api/v1/clipboard/text")
+    async def mobile_send_text(auth: tuple[TrustedDevice, bytes] = Depends(require_device)):
+        device, body = auth
+        data = _decrypt_json_body(device, body, f"{device.device_id}|clip_text")
+        text = str(data.get("text", ""))
+        if not text.strip():
+            raise HTTPException(status_code=400, detail={"code": "EMPTY_TEXT"})
+        item = state.clipboard.receive_phone_text(device.device_id, text)
+        return _encrypt_json_response(
+            device,
+            state,
+            f"{device.device_id}|clip_text_res",
+            {"item": item.model_dump()},
+        )
+
+    @app.get("/api/v1/items/{item_id}/blob")
+    async def mobile_get_item_blob(item_id: str, auth: tuple[TrustedDevice, bytes] = Depends(require_device)):
+        device, _ = auth
+        item = state.clipboard.history.get_for_device(item_id, device.device_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail={"code": "ITEM_NOT_FOUND"})
+        blob = state.clipboard.history.get_blob(item_id)
+        if blob is None:
+            raise HTTPException(status_code=404, detail={"code": "BLOB_NOT_FOUND"})
+        encrypted = aead_encrypt(
+            device.session_key,
+            DIR_PC_TO_PHONE,
+            state.next_counter(),
+            blob,
+            f"{device.device_id}|item_blob|{item_id}".encode("utf-8"),
+        )
+        return Response(content=encrypted, media_type="application/octet-stream")
+
+    @app.post("/api/v1/uploads/init")
+    async def mobile_upload_init(auth: tuple[TrustedDevice, bytes] = Depends(require_device)):
+        device, body = auth
+        data = _decrypt_json_body(device, body, f"{device.device_id}|upload_init")
+        state.uploads.cleanup_stale()
+        session = state.uploads.init_upload(
+            device_id=device.device_id,
+            filename=str(data.get("filename", "file")),
+            size=int(data.get("size", -1)),
+            mime=str(data.get("mime", "application/octet-stream")),
+            total_chunks=int(data.get("total_chunks", 0)),
+            settings=state.settings,
+        )
+        return _encrypt_json_response(
+            device,
+            state,
+            f"{device.device_id}|upload_init_res",
+            {
+                "upload_id": session.upload_id,
+                "chunk_size": CHUNK_SIZE,
+                "filename": session.sanitized_name,
+            },
+        )
+
+    @app.post("/api/v1/uploads/{upload_id}/chunk/{index}")
+    async def mobile_upload_chunk(
+        upload_id: str,
+        index: int,
+        auth: tuple[TrustedDevice, bytes] = Depends(require_device),
+    ):
+        device, body = auth
+        aad = f"{device.device_id}|upload_chunk|{upload_id}|{index}".encode("utf-8")
+        try:
+            plaintext, _ = aead_decrypt(device.session_key, body, DIR_PHONE_TO_PC, aad)
+        except CryptoError as exc:
+            raise HTTPException(status_code=400, detail={"code": "DECRYPT_FAILED"}) from exc
+        written = state.uploads.write_chunk(upload_id, device.device_id, index, plaintext)
+        return {"ok": True, "bytes_written": written}
+
+    @app.post("/api/v1/uploads/{upload_id}/finalize")
+    async def mobile_upload_finalize(
+        upload_id: str,
+        auth: tuple[TrustedDevice, bytes] = Depends(require_device),
+    ):
+        device, body = auth
+        data = _decrypt_json_body(device, body, f"{device.device_id}|upload_fin|{upload_id}")
+        completed = state.uploads.finalize_upload(
+            upload_id=upload_id,
+            device_id=device.device_id,
+            expected_sha256=str(data.get("sha256", "")),
+        )
+        item = state.clipboard.record_phone_file(
+            device_id=device.device_id,
+            filename=completed.filename,
+            local_path=completed.local_path,
+            size=completed.size,
+            mime=completed.mime,
+        )
+        return _encrypt_json_response(
+            device,
+            state,
+            f"{device.device_id}|upload_fin_res",
+            {"item": item.model_dump()},
+        )
+
+    @app.delete("/api/v1/uploads/{upload_id}")
+    async def mobile_upload_cancel(
+        upload_id: str,
+        auth: tuple[TrustedDevice, bytes] = Depends(require_device),
+    ):
+        device, _ = auth
+        cancelled = state.uploads.cancel_upload(upload_id, device.device_id)
+        return {"ok": cancelled}
+
+    @app.get("/api/v1/files/{file_id}/meta")
+    async def mobile_file_meta(file_id: str, auth: tuple[TrustedDevice, bytes] = Depends(require_device)):
+        device, _ = auth
+        staged = state.downloads.get_file(file_id)
+        if staged is None:
+            raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
+        # Verify device is allowed to access this staged file via feed visibility
+        allowed = any(it.file_id == file_id for it in state.clipboard.history.list_for_device(device.device_id))
+        if not allowed:
+            raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
+        return _encrypt_json_response(
+            device,
+            state,
+            f"{device.device_id}|file_meta|{file_id}",
+            {
+                "file_id": staged.file_id,
+                "filename": staged.filename,
+                "size": staged.size,
+                "total_chunks": staged.total_chunks,
+                "chunk_size": CHUNK_SIZE,
+                "mime": staged.mime,
+            },
+        )
+
+    @app.get("/api/v1/files/{file_id}/chunk/{index}")
+    async def mobile_file_chunk(
+        file_id: str,
+        index: int,
+        auth: tuple[TrustedDevice, bytes] = Depends(require_device),
+    ):
+        device, _ = auth
+        allowed = any(it.file_id == file_id for it in state.clipboard.history.list_for_device(device.device_id))
+        if not allowed:
+            raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
+        raw_chunk = state.downloads.read_chunk(file_id, index)
+        encrypted = aead_encrypt(
+            device.session_key,
+            DIR_PC_TO_PHONE,
+            state.next_counter(),
+            raw_chunk,
+            f"{device.device_id}|file_chunk|{file_id}|{index}".encode("utf-8"),
+        )
+        return Response(content=encrypted, media_type="application/octet-stream")
+
+    @app.post("/api/v1/session/disconnect")
+    async def mobile_disconnect(auth: tuple[TrustedDevice, bytes] = Depends(require_device)):
+        device, _ = auth
+        state.pairing.revoke_device(device.device_id)
+        await state.ws_hub.disconnect_device(device.device_id)
+        state.ws_hub.dispatch_desktop_event(
+            {"type": "devices_updated", "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids())}
+        )
+        return {"ok": True}
+
+    @app.websocket("/ws")
+    async def mobile_websocket(websocket: WebSocket):
+        state.ws_hub.bind_loop(asyncio.get_running_loop())
+        await websocket.accept()
+        device: TrustedDevice | None = None
+        try:
+            raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=3.0)
+            msg = json.loads(raw_auth)
+            if not isinstance(msg, dict) or msg.get("type") != "auth":
+                await websocket.close(code=4401)
+                return
+            client_ip = websocket.client.host if websocket.client else ""
+            device = state.pairing.verify_ws_auth(
+                device_id=str(msg.get("device_id", "")),
+                timestamp=str(msg.get("timestamp", "")),
+                nonce=str(msg.get("nonce", "")),
+                auth_hex=str(msg.get("auth", "")),
+                client_ip=client_ip,
+            )
+        except Exception:
+            try:
+                await websocket.close(code=4401)
+            except Exception:
+                pass
+            return
+
+        state.ws_hub.register_mobile(device.device_id, websocket)
+        await state.ws_hub.broadcast_desktop(
+            {"type": "devices_updated", "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids())}
+        )
+        await state.ws_hub.send_encrypted_to_device(
+            device.device_id,
+            {"type": "hello", "paused": state.clipboard.paused, "pc_name": state.pc_name},
+        )
+
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            state.ws_hub.unregister_mobile(device.device_id, websocket)
+            await state.ws_hub.broadcast_desktop(
+                {"type": "devices_updated", "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids())}
+            )
+
+    # ---------------- Desktop Loopback API (/api/desktop/*) ----------------
+
+    @app.get("/api/desktop/state", dependencies=[Depends(require_desktop)])
+    async def desktop_state():
+        return {
+            "pc_name": state.pc_name,
+            "port": state.port,
+            "lan_ip": state.lan_ip,
+            "interfaces": [iface.model_dump() for iface in list_lan_interfaces()],
+            "paused": state.clipboard.paused,
+            "settings": state.settings.model_dump(),
+            "qr": state.current_qr_info(),
+            "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids()),
+            "items": [it.model_dump() for it in state.clipboard.history.list_for_desktop()],
+        }
+
+    @app.post("/api/desktop/pairing/new", dependencies=[Depends(require_desktop)])
+    async def desktop_new_pairing():
+        state.pairing.create_pairing_session()
+        qr = state.current_qr_info()
+        await state.ws_hub.broadcast_desktop({"type": "pairing_updated", "qr": qr})
+        return {"qr": qr}
+
+    @app.post("/api/desktop/pause", dependencies=[Depends(require_desktop)])
+    async def desktop_set_pause(req: PauseRequest):
+        paused = state.clipboard.set_paused(req.paused)
+        if state.on_pause_changed is not None:
+            try:
+                state.on_pause_changed(paused)
+            except Exception:
+                pass
+        await state.ws_hub.broadcast_desktop({"type": "pause_changed", "paused": paused})
+        await state.ws_hub.broadcast_mobile({"type": "pause_changed", "paused": paused})
+        return {"paused": paused}
+
+    @app.patch("/api/desktop/settings", dependencies=[Depends(require_desktop)])
+    async def desktop_patch_settings(patch: SettingsPatchRequest):
+        current = state.settings.model_dump()
+        for key, value in patch.model_dump(exclude_none=True).items():
+            current[key] = value
+        try:
+            updated = AppSettings.model_validate(current)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_SETTINGS", "error": str(exc)}) from exc
+
+        state.settings = updated
+        state.settings_store.save(updated)
+        state.lan_ip = pick_lan_ip(updated.preferred_ip)
+        state.pairing.set_remember_devices(updated.remember_devices)
+        state.clipboard.history.set_maxlen(updated.clipboard_history_limit)
+
+        qr = state.current_qr_info()
+        await state.ws_hub.broadcast_desktop(
+            {
+                "type": "settings_changed",
+                "settings": updated.model_dump(),
+                "lan_ip": state.lan_ip,
+                "qr": qr,
+                "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids()),
+            }
+        )
+        await state.ws_hub.broadcast_mobile(
+            {
+                "type": "settings_changed",
+                "settings": {
+                    "max_upload_mb": updated.max_upload_mb,
+                    "max_download_mb": updated.max_download_mb,
+                    "block_executables": updated.block_executables,
+                    "remember_devices": updated.remember_devices,
+                },
+            }
+        )
+        return {"settings": updated.model_dump(), "lan_ip": state.lan_ip, "qr": qr}
+
+    @app.post("/api/desktop/devices/{device_id}/revoke", dependencies=[Depends(require_desktop)])
+    async def desktop_revoke_device(device_id: str):
+        removed = state.pairing.revoke_device(device_id)
+        await state.ws_hub.disconnect_device(device_id)
+        devices = state.pairing.list_devices(state.ws_hub.connected_device_ids())
+        await state.ws_hub.broadcast_desktop({"type": "devices_updated", "devices": devices})
+        return {"removed": removed, "devices": devices}
+
+    @app.post("/api/desktop/devices/revoke-all", dependencies=[Depends(require_desktop)])
+    async def desktop_revoke_all():
+        device_ids = [d["device_id"] for d in state.pairing.list_devices()]
+        count = state.pairing.revoke_all()
+        for did in device_ids:
+            await state.ws_hub.disconnect_device(did)
+        await state.ws_hub.broadcast_desktop({"type": "devices_updated", "devices": []})
+        return {"revoked": count, "devices": []}
+
+    @app.post("/api/desktop/files/stage", dependencies=[Depends(require_desktop)])
+    async def desktop_stage_paths(req: StagePathsRequest):
+        staged_items = []
+        for raw_path in req.paths:
+            p = Path(raw_path)
+            mime, _ = mimetypes.guess_type(str(p))
+            staged = state.downloads.stage_file(p, state.settings, mime=mime or "application/octet-stream")
+            item = state.clipboard.record_pc_staged_file(
+                file_id=staged.file_id,
+                filename=staged.filename,
+                local_path=staged.path,
+                size=staged.size,
+                mime=staged.mime,
+            )
+            staged_items.append(item.model_dump())
+        return {"items": staged_items}
+
+    @app.post("/api/desktop/files/upload-stage", dependencies=[Depends(require_desktop)])
+    async def desktop_upload_stage(request: Request):
+        """Stage a file dropped onto HTML5 desktop drop zone (respecting max_download_mb)."""
+        raw_name = unquote(request.headers.get("X-Filename", "file"))
+        clean_name = sanitize_filename(raw_name or "file")
+        max_bytes = state.settings.max_download_mb * 1024 * 1024
+        temp_path = state.staged_dir / f"{secrets.token_hex(8)}_{clean_name}"
+        written = 0
+        try:
+            with open(temp_path, "wb") as out:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise TransferPolicyError(
+                            "DOWNLOAD_TOO_LARGE",
+                            413,
+                            f"PC-to-phone file exceeds {state.settings.max_download_mb} MB limit.",
+                        )
+                    out.write(chunk)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+
+        mime = request.headers.get("X-Mime") or mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
+        staged = state.downloads.stage_file(
+            temp_path, state.settings, display_name=clean_name, mime=mime, ephemeral=True
+        )
+        item = state.clipboard.record_pc_staged_file(
+            file_id=staged.file_id,
+            filename=staged.filename,
+            local_path=staged.path,
+            size=staged.size,
+            mime=staged.mime,
+        )
+        return {"item": item.model_dump()}
+
+    @app.post("/api/desktop/items/{item_id}/copy", dependencies=[Depends(require_desktop)])
+    async def desktop_copy_item(item_id: str):
+        ok = state.clipboard.copy_item_to_pc_clipboard(item_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail={"code": "ITEM_NOT_FOUND"})
+        return {"ok": True}
+
+    @app.post("/api/desktop/items/{item_id}/reveal", dependencies=[Depends(require_desktop)])
+    async def desktop_reveal_item(item_id: str):
+        item = state.clipboard.history.get_for_desktop(item_id)
+        if item is None or not item.local_path:
+            raise HTTPException(status_code=404, detail={"code": "ITEM_NOT_FOUND"})
+        target = Path(item.local_path)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail={"code": "FILE_NOT_FOUND"})
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", "/select,", str(target)])
+        return {"ok": True}
+
+    @app.delete("/api/desktop/items/{item_id}", dependencies=[Depends(require_desktop)])
+    async def desktop_delete_item(item_id: str):
+        deleted = state.clipboard.history.delete(item_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail={"code": "ITEM_NOT_FOUND"})
+        if deleted.file_id:
+            state.downloads.remove_file(deleted.file_id)
+        await state.ws_hub.broadcast_desktop({"type": "item_deleted", "item_id": item_id})
+        await state.ws_hub.broadcast_mobile(
+            {"type": "item_deleted", "item_id": item_id},
+            owner_device_id=deleted.owner_device_id,
+        )
+        return {"ok": True}
+
+    @app.websocket("/ws/desktop")
+    async def desktop_websocket(websocket: WebSocket):
+        state.ws_hub.bind_loop(asyncio.get_running_loop())
+        host = websocket.client.host if websocket.client else ""
+        if host not in LOOPBACK_HOSTS:
+            await websocket.close(code=4403)
+            return
+        await websocket.accept()
+        try:
+            raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=3.0)
+            msg = json.loads(raw_auth)
+            token = str(msg.get("token", "")) if isinstance(msg, dict) else ""
+            if not token or not secrets.compare_digest(token, state.desktop_token):
+                await websocket.close(code=4403)
+                return
+        except Exception:
+            try:
+                await websocket.close(code=4403)
+            except Exception:
+                pass
+            return
+
+        state.ws_hub.register_desktop(websocket)
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            state.ws_hub.unregister_desktop(websocket)
+
+    return app
