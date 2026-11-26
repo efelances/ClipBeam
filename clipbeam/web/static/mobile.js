@@ -16,11 +16,21 @@
   let items = [];
   let pcPaused = false;
   let settings = { max_upload_mb: 250, max_download_mb: 150, block_executables: true };
+  const MAX_RECONNECT_ATTEMPTS = 6;
+  const RECONNECT_SCHEDULE_MS = [1000, 2000, 4000, 8000, 15000, 30000];
+
   let ws = null;
-  let reconnectDelay = 1000;
+  let reconnectTimer = null;
+  let sleepTimer = null;
+  let isSleeping = false;
+  let reconnectAttempts = 0;
+  let lastWsActivity = Date.now();
+  let lastResumeTs = 0;
   let heartbeatTimer = null;
   let pongTimeoutTimer = null;
   let wakeLockSentinel = null;
+  let batterySaver = window.localStorage.getItem("clipbeam_battery_saver") !== "0";
+  let compressPhotos = window.localStorage.getItem("clipbeam_compress_photos") === "1";
   const activeQueues = new Map();
 
   // Signature pad state
@@ -259,6 +269,16 @@
       txt.textContent = t("status_offline");
       return;
     }
+    if (statusOverride === "sleeping" || isSleeping) {
+      pill.classList.remove("online");
+      txt.textContent = t("status_sleeping");
+      return;
+    }
+    if (statusOverride === "paused_reconnect") {
+      pill.classList.remove("online");
+      txt.textContent = t("status_paused_reconnect");
+      return;
+    }
     if (statusOverride === "reconnecting") {
       pill.classList.remove("online");
       txt.textContent = t("status_reconnecting");
@@ -267,6 +287,9 @@
     if (ws && ws.readyState === WebSocket.OPEN) {
       pill.classList.add("online");
       txt.textContent = t("status_online") + " · " + session.pcName;
+    } else if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      pill.classList.remove("online");
+      txt.textContent = t("status_paused_reconnect");
     } else {
       pill.classList.remove("online");
       txt.textContent = t("status_reconnecting");
@@ -339,17 +362,25 @@
       const pct = Math.round(((idx + 1) / meta.total_chunks) * 100);
       if (q) {
         q.pct = pct;
-        renderQueue();
+        updateQueueItemUI(queueId);
       }
     }
     const blob = new Blob(parts, { type: meta.mime || "application/octet-stream" });
     triggerBlobDownload(blob, meta.filename || displayName || "clipbeam_file");
     activeQueues.delete(queueId);
     renderQueue();
+    scheduleSleepIfIdle();
+  }
+
+  function hasRunningTransfers() {
+    for (const q of activeQueues.values()) {
+      if (!q.error && !q.cancelled) return true;
+    }
+    return false;
   }
 
   async function acquireWakeLock() {
-    if (!("wakeLock" in navigator) || wakeLockSentinel || activeQueues.size === 0) return;
+    if (!("wakeLock" in navigator) || wakeLockSentinel || !hasRunningTransfers() || document.hidden) return;
     try {
       wakeLockSentinel = await navigator.wakeLock.request("screen");
       wakeLockSentinel.addEventListener("release", () => {
@@ -359,12 +390,22 @@
   }
 
   async function releaseWakeLock() {
-    if (wakeLockSentinel && activeQueues.size === 0) {
+    if (wakeLockSentinel) {
       try {
         await wakeLockSentinel.release();
       } catch (_e) {}
       wakeLockSentinel = null;
     }
+  }
+
+  function updateQueueItemUI(qid) {
+    const q = activeQueues.get(qid);
+    if (!q || !q._statusEl || !q._fillEl) {
+      renderQueue();
+      return;
+    }
+    q._statusEl.textContent = q.error || (q.mode === "down" ? t("downloading", { pct: q.pct }) : t("uploading", { pct: q.pct }));
+    q._fillEl.style.width = q.pct + "%";
   }
 
   function renderQueue() {
@@ -376,7 +417,11 @@
       releaseWakeLock();
       return;
     }
-    acquireWakeLock();
+    if (hasRunningTransfers()) {
+      acquireWakeLock();
+    } else {
+      releaseWakeLock();
+    }
     card.classList.remove("hidden");
     for (const [qid, q] of activeQueues.entries()) {
       const row = document.createElement("div");
@@ -398,6 +443,9 @@
       fill.style.width = q.pct + "%";
       track.appendChild(fill);
 
+      q._statusEl = status;
+      q._fillEl = fill;
+
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "btn btn-sm";
@@ -410,6 +458,7 @@
         }
         activeQueues.delete(qid);
         renderQueue();
+        scheduleSleepIfIdle();
       });
 
       row.appendChild(top);
@@ -453,6 +502,8 @@
       if (item.preview_b64) {
         const img = document.createElement("img");
         img.className = "feed-thumb";
+        img.loading = "lazy";
+        img.decoding = "async";
         img.alt = item.filename || "image";
         img.src = "data:image/png;base64," + item.preview_b64;
         card.appendChild(img);
@@ -556,8 +607,36 @@
     }
   }
 
+  async function maybeCompressImageFile(file) {
+    if (!compressPhotos || file.size <= 1536 * 1024) return file;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) return file;
+    if (typeof createImageBitmap !== "function") return file;
+    let bitmap = null;
+    try {
+      bitmap = await createImageBitmap(file);
+      const maxSide = 2048;
+      const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.84));
+      if (!blob || blob.size >= file.size) return file;
+      const baseName = file.name.replace(/\.[^.]+$/, "") || "photo";
+      return new File([blob], baseName + ".jpg", { type: "image/jpeg" });
+    } catch (_e) {
+      return file;
+    } finally {
+      if (bitmap && bitmap.close) bitmap.close();
+    }
+  }
+
   async function uploadFilesSequential(fileList) {
-    for (const file of fileList) {
+    for (const rawFile of fileList) {
+      const file = await maybeCompressImageFile(rawFile);
       const qid = "up-" + Date.now() + "-" + Math.random().toString(16).slice(2, 6);
       const qState = { name: file.name, pct: 0, mode: "up", cancelled: false, uploadId: null };
       activeQueues.set(qid, qState);
@@ -604,7 +683,7 @@
             if (!res.ok) throw await extractApiError(res);
             completedChunks += 1;
             qState.pct = Math.round((completedChunks / totalChunks) * 100);
-            renderQueue();
+            updateQueueItemUI(qid);
           })();
 
           let tracked;
@@ -633,10 +712,12 @@
           }
           activeQueues.delete(qid);
           renderQueue();
+          scheduleSleepIfIdle();
         }
       } catch (err) {
         qState.error = mapErrorCode(err.code);
         renderQueue();
+        scheduleSleepIfIdle();
       }
     }
   }
@@ -684,15 +765,34 @@
       ev.preventDefault();
       canvas.setPointerCapture(ev.pointerId);
       sigDrawing = true;
-      sigCurrentStroke = [ptFromEvent(ev)];
+      const pt = ptFromEvent(ev);
+      sigCurrentStroke = [pt];
       sigStrokes.push(sigCurrentStroke);
-      redrawSigCanvas();
+      const ctx = canvas.getContext("2d");
+      const dpr = window.devicePixelRatio || 1;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = "#111111";
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 1.5, 0, Math.PI * 2);
+      ctx.fill();
     });
     canvas.addEventListener("pointermove", (ev) => {
       if (!sigDrawing || !sigCurrentStroke) return;
       ev.preventDefault();
-      sigCurrentStroke.push(ptFromEvent(ev));
-      redrawSigCanvas();
+      const prev = sigCurrentStroke[sigCurrentStroke.length - 1];
+      const next = ptFromEvent(ev);
+      sigCurrentStroke.push(next);
+      const ctx = canvas.getContext("2d");
+      const dpr = window.devicePixelRatio || 1;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.strokeStyle = "#111111";
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(prev.x, prev.y);
+      ctx.lineTo(next.x, next.y);
+      ctx.stroke();
     });
     function endStroke() {
       sigDrawing = false;
@@ -755,29 +855,66 @@
     }
   }
 
+  function clearReconnectTimer() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
   function startHeartbeat(sock) {
     stopHeartbeat();
     heartbeatTimer = setInterval(() => {
-      if (sock.readyState !== WebSocket.OPEN) return;
+      if (sock.readyState !== WebSocket.OPEN || document.hidden || isSleeping) return;
+      if (Date.now() - lastWsActivity < 40000) return;
       try {
         sock.send(JSON.stringify({ type: "ping" }));
         pongTimeoutTimer = setTimeout(() => {
           try { sock.close(); } catch (_e) {}
         }, 8000);
       } catch (_e) {}
-    }, 25000);
+    }, 45000);
+  }
+
+  function enterBackgroundSleep() {
+    if (!session || !document.hidden || hasRunningTransfers()) return;
+    isSleeping = true;
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+    clearReconnectTimer();
+    stopHeartbeat();
+    releaseWakeLock();
+    if (ws) {
+      const old = ws;
+      ws = null;
+      try { old.close(1000, "sleep"); } catch (_e) {}
+    }
+    renderConnPill("sleeping");
+  }
+
+  function scheduleSleepIfIdle() {
+    if (!batterySaver || !session || !document.hidden || hasRunningTransfers() || isSleeping) return;
+    if (sleepTimer) clearTimeout(sleepTimer);
+    sleepTimer = setTimeout(enterBackgroundSleep, 10000);
   }
 
   function connectWebSocket() {
-    if (!session) return;
+    if (!session || isSleeping) return;
+    if (document.hidden && !hasRunningTransfers()) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    clearReconnectTimer();
+
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const sock = new WebSocket(proto + "//" + window.location.host + "/ws");
     ws = sock;
     sock.binaryType = "arraybuffer";
 
     sock.addEventListener("open", () => {
-      reconnectDelay = 1000;
+      reconnectAttempts = 0;
+      lastWsActivity = Date.now();
       const ts = String(Math.floor(Date.now() / 1000));
       const nonce = C.bytesToHex(C.randomBytes(12));
       const sig = C.bytesToHex(C.hmacSha256(session.keyBytes, C.utf8Encode("WS\n/ws\n" + ts + "\n" + nonce + "\n")));
@@ -793,6 +930,7 @@
     });
 
     sock.addEventListener("message", (ev) => {
+      lastWsActivity = Date.now();
       if (typeof ev.data === "string") {
         try {
           const ctrl = JSON.parse(ev.data);
@@ -836,16 +974,29 @@
     });
 
     sock.addEventListener("close", (ev) => {
+      if (ws === sock) ws = null;
       stopHeartbeat();
       if (ev.code === 4401) {
         handleAuthLost();
         return;
       }
+      if (isSleeping) {
+        renderConnPill("sleeping");
+        return;
+      }
+      if ((document.hidden && !hasRunningTransfers()) || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+        renderConnPill("paused_reconnect");
+        return;
+      }
+      if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        renderConnPill("paused_reconnect");
+        return;
+      }
+      const delay = RECONNECT_SCHEDULE_MS[Math.min(reconnectAttempts, RECONNECT_SCHEDULE_MS.length - 1)];
+      reconnectAttempts += 1;
       renderConnPill("reconnecting");
-      setTimeout(() => {
-        reconnectDelay = Math.min(8000, reconnectDelay * 1.5);
-        connectWebSocket();
-      }, reconnectDelay);
+      clearReconnectTimer();
+      reconnectTimer = setTimeout(connectWebSocket, delay);
     });
   }
 
@@ -956,6 +1107,27 @@
       applyContrast(!highContrast);
     });
 
+    $("batterySaverCheck").checked = batterySaver;
+    $("batterySaverCheck").addEventListener("change", (e) => {
+      batterySaver = !!e.target.checked;
+      window.localStorage.setItem("clipbeam_battery_saver", batterySaver ? "1" : "0");
+    });
+
+    $("compressPhotosCheck").checked = compressPhotos;
+    $("compressPhotosCheck").addEventListener("change", (e) => {
+      compressPhotos = !!e.target.checked;
+      window.localStorage.setItem("clipbeam_compress_photos", compressPhotos ? "1" : "0");
+    });
+
+    $("mobileConnPill").style.cursor = "pointer";
+    $("mobileConnPill").addEventListener("click", () => {
+      if (!session) return;
+      if (isSleeping || !ws || ws.readyState !== WebSocket.OPEN) {
+        lastResumeTs = 0;
+        resumeFromBackground();
+      }
+    });
+
     $("connectBtn").addEventListener("click", handlePairSubmit);
     $("pinInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") handlePairSubmit();
@@ -1001,18 +1173,37 @@
     });
 
     function resumeFromBackground() {
+      if (sleepTimer) {
+        clearTimeout(sleepTimer);
+        sleepTimer = null;
+      }
       if (!session) return;
-      reconnectDelay = 1000;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      const now = Date.now();
+      if (now - lastResumeTs < 300) return;
+      lastResumeTs = now;
+      isSleeping = false;
+      reconnectAttempts = 0;
       loadBootstrap().catch(() => {});
       connectWebSocket();
-      if (activeQueues.size > 0) acquireWakeLock();
+      if (hasRunningTransfers()) acquireWakeLock();
     }
 
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") resumeFromBackground();
+      if (document.hidden) {
+        releaseWakeLock();
+        scheduleSleepIfIdle();
+      } else {
+        resumeFromBackground();
+      }
     });
     window.addEventListener("pageshow", resumeFromBackground);
     window.addEventListener("online", resumeFromBackground);
+    window.addEventListener("offline", () => {
+      clearReconnectTimer();
+      stopHeartbeat();
+      renderConnPill("paused_reconnect");
+    });
 
     pairParams = parseHashFragment();
     if (pairParams) {

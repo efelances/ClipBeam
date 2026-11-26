@@ -62,3 +62,13 @@ def test_web_routes_zero_cdn_palette_and_js_syntax(tmp_path):
 
     for js_file in ("crypto.js", "desktop.js", "mobile.js"):
         subprocess.run(["node", "--check", str(WEB_DIR / "static" / js_file)], check=True)
+
+    mobile_js = (WEB_DIR / "static" / "mobile.js").read_text(encoding="utf-8")
+    for expected in (
+        "enterBackgroundSleep",
+        "hasRunningTransfers",
+        "MAX_RECONNECT_ATTEMPTS",
+        'loading = "lazy"',
+        '"offline"',
+    ):
+        assert expected in mobile_js, f"Missing battery optimization symbol {expected} in mobile.js"

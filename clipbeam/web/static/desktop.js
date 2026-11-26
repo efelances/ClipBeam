@@ -17,6 +17,8 @@
   let systemData = null;
   let qrVisible = true;
   let ws = null;
+  let wsReconnectDelay = 1500;
+  let wsReconnectTimer = null;
 
   function $(id) {
     return document.getElementById(id);
@@ -478,9 +480,14 @@
   }
 
   function connectDesktopWs() {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(proto + "//" + window.location.host + "/ws/desktop");
     ws.addEventListener("open", () => {
+      wsReconnectDelay = 1500;
       ws.send(JSON.stringify({ token: DESKTOP_TOKEN }));
     });
     ws.addEventListener("message", (ev) => {
@@ -527,7 +534,10 @@
       } catch (_e) {}
     });
     ws.addEventListener("close", () => {
-      setTimeout(connectDesktopWs, 1500);
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectDelay = Math.min(10000, Math.round(wsReconnectDelay * 1.6));
+        connectDesktopWs();
+      }, wsReconnectDelay);
     });
   }
 
