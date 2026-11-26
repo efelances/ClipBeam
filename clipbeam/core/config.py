@@ -57,6 +57,7 @@ class AppSettings(BaseModel):
     block_executables: bool = True
     remember_devices: bool = True
     language: Literal["auto", "en", "tr", "de", "es"] = "auto"
+    theme: Literal["light", "dark"] = "dark"
     high_contrast: bool = False
     preferred_ip: str = ""
     clipboard_history_limit: int = Field(default=25, ge=5, le=100)

@@ -40,6 +40,7 @@
     });
     const langSel = $("langSelect");
     if (langSel) langSel.value = currentLang;
+    updateThemeBtn();
     if (stateData) {
       renderHeaderStatus();
       renderPause();
@@ -48,6 +49,22 @@
       renderFeed();
       renderDevices();
     }
+  }
+
+  function updateThemeBtn() {
+    const btn = $("themeBtn");
+    if (!btn) return;
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    btn.textContent = isDark ? t("theme_light") : t("theme_dark");
+  }
+
+  function applyTheme(theme) {
+    if (theme === "dark") {
+      document.documentElement.setAttribute("data-theme", "dark");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+    updateThemeBtn();
   }
 
   function applyContrast(high) {
@@ -363,6 +380,7 @@
           if (msg.lan_ip) stateData.lan_ip = msg.lan_ip;
           if (msg.qr) stateData.qr = msg.qr;
           if (msg.devices) stateData.devices = msg.devices;
+          applyTheme(stateData.settings.theme);
           applyContrast(stateData.settings.high_contrast);
           renderQr();
           renderDropSub();
@@ -385,8 +403,20 @@
 
     const sLang = stateData.settings.language;
     currentLang = sLang && sLang !== "auto" ? sLang : detectDefaultLang();
+    applyTheme(stateData.settings.theme);
     applyContrast(stateData.settings.high_contrast);
     applyTranslations();
+
+    $("themeBtn").addEventListener("click", async () => {
+      const next = stateData.settings.theme === "dark" ? "light" : "dark";
+      stateData.settings.theme = next;
+      applyTheme(next);
+      await apiFetch("/api/desktop/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: next }),
+      });
+    });
 
     $("langSelect").addEventListener("change", async (e) => {
       currentLang = e.target.value;

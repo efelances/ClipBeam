@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -111,13 +112,29 @@ def build_and_install(install: bool) -> Path:
     install_dir = local_app / "ClipBeam"
     install_dir.mkdir(parents=True, exist_ok=True)
 
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/IM", "ClipBeam.exe", "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        time.sleep(0.8)
+
     # Preserve settings.json and devices.json across upgrades while replacing binary + _internal
     for entry in built_dir.iterdir():
         dest = install_dir / entry.name
-        if dest.is_dir():
-            shutil.rmtree(dest)
-        elif dest.exists():
-            dest.unlink()
+        for attempt in range(10):
+            try:
+                if dest.is_dir():
+                    shutil.rmtree(dest)
+                elif dest.exists():
+                    dest.unlink()
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.3)
         if entry.is_dir():
             shutil.copytree(entry, dest)
         else:

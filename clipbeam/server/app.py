@@ -84,6 +84,7 @@ class SettingsPatchRequest(BaseModel):
     block_executables: bool | None = None
     remember_devices: bool | None = None
     language: str | None = None
+    theme: str | None = None
     high_contrast: bool | None = None
     preferred_ip: str | None = None
 
@@ -100,6 +101,7 @@ class ClipBeamState:
         desktop_token: str | None = None,
         on_pause_changed: Callable[[bool], None] | None = None,
         on_request_show_qr: Callable[[], None] | None = None,
+        on_focus_window: Callable[[], None] | None = None,
     ) -> None:
         self.data_dir = Path(data_dir) if data_dir is not None else get_app_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -123,6 +125,7 @@ class ClipBeamState:
         self.ws_hub = WebSocketHub(self.pairing)
         self.on_pause_changed = on_pause_changed
         self.on_request_show_qr = on_request_show_qr
+        self.on_focus_window = on_focus_window
 
         self._state_lock = threading.RLock()
         self._tx_counter = 0
@@ -544,7 +547,13 @@ def create_app(state: ClipBeamState) -> FastAPI:
 
         try:
             while True:
-                await websocket.receive_text()
+                raw_msg = await websocket.receive_text()
+                try:
+                    pkt = json.loads(raw_msg)
+                    if isinstance(pkt, dict) and pkt.get("type") == "ping":
+                        await websocket.send_text('{"type":"pong"}')
+                except Exception:
+                    pass
         except WebSocketDisconnect:
             pass
         except Exception:
@@ -570,6 +579,15 @@ def create_app(state: ClipBeamState) -> FastAPI:
             "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids()),
             "items": [it.model_dump() for it in state.clipboard.history.list_for_desktop()],
         }
+
+    @app.post("/api/desktop/focus", dependencies=[Depends(require_desktop)])
+    async def desktop_focus_window():
+        if state.on_focus_window is not None:
+            try:
+                state.on_focus_window()
+            except Exception:
+                pass
+        return {"ok": True}
 
     @app.post("/api/desktop/pairing/new", dependencies=[Depends(require_desktop)])
     async def desktop_new_pairing():
@@ -759,7 +777,13 @@ def create_app(state: ClipBeamState) -> FastAPI:
         state.ws_hub.register_desktop(websocket)
         try:
             while True:
-                await websocket.receive_text()
+                raw_msg = await websocket.receive_text()
+                try:
+                    pkt = json.loads(raw_msg)
+                    if isinstance(pkt, dict) and pkt.get("type") == "ping":
+                        await websocket.send_text('{"type":"pong"}')
+                except Exception:
+                    pass
         except WebSocketDisconnect:
             pass
         except Exception:

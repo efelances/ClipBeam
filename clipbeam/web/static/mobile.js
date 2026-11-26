@@ -8,6 +8,7 @@
 
   let i18nDict = {};
   let currentLang = "en";
+  let currentTheme = "dark";
   let highContrast = false;
   let pairParams = null; // { pairId, qrSecret }
   let session = null; // { deviceId, keyBytes, pcName, remember }
@@ -17,6 +18,9 @@
   let settings = { max_upload_mb: 250, max_download_mb: 150, block_executables: true };
   let ws = null;
   let reconnectDelay = 1000;
+  let heartbeatTimer = null;
+  let pongTimeoutTimer = null;
+  let wakeLockSentinel = null;
   const activeQueues = new Map();
 
   function $(id) {
@@ -41,6 +45,23 @@
     return str;
   }
 
+  function updateMobileThemeBtn() {
+    const btn = $("mobileThemeBtn");
+    if (!btn) return;
+    btn.textContent = currentTheme === "dark" ? t("theme_light") : t("theme_dark");
+  }
+
+  function applyTheme(theme) {
+    currentTheme = theme === "light" ? "light" : "dark";
+    window.localStorage.setItem("clipbeam_theme", currentTheme);
+    if (currentTheme === "dark") {
+      document.documentElement.setAttribute("data-theme", "dark");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+    updateMobileThemeBtn();
+  }
+
   function applyTranslations() {
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       el.textContent = t(el.getAttribute("data-i18n"));
@@ -48,6 +69,7 @@
     $("textInput").placeholder = t("send_text_placeholder");
     $("deviceNameInput").placeholder = t("device_name_placeholder");
     $("mobileLangSelect").value = currentLang;
+    updateMobileThemeBtn();
     renderConnPill();
     renderFeed();
     renderQueue();
@@ -322,14 +344,35 @@
     renderQueue();
   }
 
+  async function acquireWakeLock() {
+    if (!("wakeLock" in navigator) || wakeLockSentinel || activeQueues.size === 0) return;
+    try {
+      wakeLockSentinel = await navigator.wakeLock.request("screen");
+      wakeLockSentinel.addEventListener("release", () => {
+        wakeLockSentinel = null;
+      });
+    } catch (_e) {}
+  }
+
+  async function releaseWakeLock() {
+    if (wakeLockSentinel && activeQueues.size === 0) {
+      try {
+        await wakeLockSentinel.release();
+      } catch (_e) {}
+      wakeLockSentinel = null;
+    }
+  }
+
   function renderQueue() {
     const card = $("queueCard");
     const list = $("queueList");
     list.textContent = "";
     if (activeQueues.size === 0) {
       card.classList.add("hidden");
+      releaseWakeLock();
       return;
     }
+    acquireWakeLock();
     card.classList.remove("hidden");
     for (const [qid, q] of activeQueues.entries()) {
       const row = document.createElement("div");
@@ -510,6 +553,8 @@
         );
         qState.uploadId = initRes.upload_id;
         const hasher = new C.Sha256Hasher();
+        let completedChunks = 0;
+        const inflight = new Set();
 
         for (let idx = 0; idx < totalChunks; idx++) {
           if (qState.cancelled) break;
@@ -520,18 +565,33 @@
           const aad = session.deviceId + "|upload_chunk|" + initRes.upload_id + "|" + idx;
           const encChunk = C.aeadEncrypt(session.keyBytes, C.DIR_PHONE_TO_PC, nextCounter(), sliceBuf, C.utf8Encode(aad));
           const chunkPath = "/api/v1/uploads/" + initRes.upload_id + "/chunk/" + idx;
-          const res = await fetch(chunkPath, {
-            method: "POST",
-            headers: signedHeaders("POST", chunkPath, encChunk),
-            body: encChunk,
-          });
-          if (res.status === 401) {
-            handleAuthLost();
-            return;
+
+          const reqPromise = (async () => {
+            const res = await fetch(chunkPath, {
+              method: "POST",
+              headers: signedHeaders("POST", chunkPath, encChunk),
+              body: encChunk,
+            });
+            if (res.status === 401) {
+              handleAuthLost();
+              throw new Error("AUTH_LOST");
+            }
+            if (!res.ok) throw await extractApiError(res);
+            completedChunks += 1;
+            qState.pct = Math.round((completedChunks / totalChunks) * 100);
+            renderQueue();
+          })();
+
+          let tracked;
+          tracked = reqPromise.finally(() => inflight.delete(tracked));
+          inflight.add(tracked);
+          if (inflight.size >= 2) {
+            await Promise.race(inflight);
           }
-          if (!res.ok) throw await extractApiError(res);
-          qState.pct = Math.round(((idx + 1) / totalChunks) * 100);
-          renderQueue();
+        }
+
+        if (inflight.size > 0) {
+          await Promise.all(inflight);
         }
 
         if (!qState.cancelled) {
@@ -566,29 +626,65 @@
     showMainView();
   }
 
+  function stopHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (pongTimeoutTimer) {
+      clearTimeout(pongTimeoutTimer);
+      pongTimeoutTimer = null;
+    }
+  }
+
+  function startHeartbeat(sock) {
+    stopHeartbeat();
+    heartbeatTimer = setInterval(() => {
+      if (sock.readyState !== WebSocket.OPEN) return;
+      try {
+        sock.send(JSON.stringify({ type: "ping" }));
+        pongTimeoutTimer = setTimeout(() => {
+          try { sock.close(); } catch (_e) {}
+        }, 8000);
+      } catch (_e) {}
+    }, 25000);
+  }
+
   function connectWebSocket() {
     if (!session) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(proto + "//" + window.location.host + "/ws");
-    ws.binaryType = "arraybuffer";
+    const sock = new WebSocket(proto + "//" + window.location.host + "/ws");
+    ws = sock;
+    sock.binaryType = "arraybuffer";
 
-    ws.addEventListener("open", () => {
+    sock.addEventListener("open", () => {
       reconnectDelay = 1000;
       const ts = String(Math.floor(Date.now() / 1000));
       const nonce = C.bytesToHex(C.randomBytes(12));
       const sig = C.bytesToHex(C.hmacSha256(session.keyBytes, C.utf8Encode("WS\n/ws\n" + ts + "\n" + nonce + "\n")));
-      ws.send(JSON.stringify({
+      sock.send(JSON.stringify({
         type: "auth",
         device_id: session.deviceId,
         timestamp: ts,
         nonce: nonce,
         auth: sig,
       }));
+      startHeartbeat(sock);
       renderConnPill();
     });
 
-    ws.addEventListener("message", (ev) => {
+    sock.addEventListener("message", (ev) => {
+      if (typeof ev.data === "string") {
+        try {
+          const ctrl = JSON.parse(ev.data);
+          if (ctrl && ctrl.type === "pong" && pongTimeoutTimer) {
+            clearTimeout(pongTimeoutTimer);
+            pongTimeoutTimer = null;
+          }
+        } catch (_e) {}
+        return;
+      }
       if (!(ev.data instanceof ArrayBuffer)) return;
       try {
         const dec = C.aeadDecrypt(
@@ -618,7 +714,8 @@
       } catch (_e) {}
     });
 
-    ws.addEventListener("close", (ev) => {
+    sock.addEventListener("close", (ev) => {
+      stopHeartbeat();
       if (ev.code === 4401) {
         handleAuthLost();
         return;
@@ -715,8 +812,14 @@
     const res = await fetch("/static/i18n.json");
     i18nDict = await res.json();
     currentLang = detectLang();
+    const savedTheme = window.localStorage.getItem("clipbeam_theme");
+    applyTheme(savedTheme || "dark");
     applyContrast(window.localStorage.getItem("clipbeam_contrast") === "1");
     applyTranslations();
+
+    $("mobileThemeBtn").addEventListener("click", () => {
+      applyTheme(currentTheme === "dark" ? "light" : "dark");
+    });
 
     $("mobileLangSelect").addEventListener("change", (e) => {
       currentLang = e.target.value;
@@ -767,12 +870,19 @@
       }
     });
 
+    function resumeFromBackground() {
+      if (!session) return;
+      reconnectDelay = 1000;
+      loadBootstrap().catch(() => {});
+      connectWebSocket();
+      if (activeQueues.size > 0) acquireWakeLock();
+    }
+
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible" && session) {
-        loadBootstrap().catch(() => {});
-        connectWebSocket();
-      }
+      if (document.visibilityState === "visible") resumeFromBackground();
     });
+    window.addEventListener("pageshow", resumeFromBackground);
+    window.addEventListener("online", resumeFromBackground);
 
     pairParams = parseHashFragment();
     if (pairParams) {

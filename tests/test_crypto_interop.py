@@ -132,6 +132,7 @@ def test_python_js_aead_bidirectional_interop_and_rejection():
         b"",
         "Merhaba Türkçe emoji 🎉".encode("utf-8"),
         os.urandom(65537),
+        os.urandom(1024 * 1024),
     ]
 
     for idx, pt in enumerate(samples):

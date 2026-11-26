@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +75,36 @@ def focus_existing_window(title: str = "ClipBeam") -> bool:
     return False
 
 
+def _signal_existing_instance(data_dir: Path) -> bool:
+    """Ask the running instance over loopback HTTP to show and focus its tray/hidden window."""
+    runtime_path = data_dir / "runtime.json"
+    if runtime_path.is_file():
+        try:
+            info = json.loads(runtime_path.read_text(encoding="utf-8"))
+            port = int(info["port"])
+            token = str(info["token"])
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/desktop/focus",
+                data=b"",
+                method="POST",
+                headers={"X-Desktop-Token": token},
+            )
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+    return focus_existing_window("ClipBeam")
+
+
+def _ensure_std_streams() -> None:
+    """Ensure sys.stdout/sys.stderr are valid writable streams in --noconsole builds."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def create_tray_icon_image(size: int = 64) -> Image.Image:
     """Generate a crisp 3-color ClipBeam tray/app icon using Pillow."""
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -82,19 +115,16 @@ def create_tray_icon_image(size: int = 64) -> Image.Image:
         radius=size // 5,
         fill=(36, 92, 70, 255),  # #245C46
     )
-    # Clipboard body in #F7F5F0
     draw.rounded_rectangle(
         [int(size * 0.22), int(size * 0.25), int(size * 0.64), int(size * 0.80)],
         radius=max(3, size // 14),
         fill=(247, 245, 240, 255),
     )
-    # Clip tab in #1C1B19
     draw.rounded_rectangle(
         [int(size * 0.31), int(size * 0.16), int(size * 0.55), int(size * 0.30)],
         radius=max(2, size // 20),
         fill=(28, 27, 25, 255),
     )
-    # Arrow accent
     y = int(size * 0.54)
     draw.line(
         [(int(size * 0.68), y), (int(size * 0.86), y)],
@@ -110,27 +140,31 @@ def create_tray_icon_image(size: int = 64) -> Image.Image:
 
 
 class DesktopJsApi:
-    """Native dialog bridge exposed to pywebview desktop frontend."""
+    """Native dialog bridge exposed to pywebview desktop frontend.
+
+    IMPORTANT: Internal state MUST use leading underscores (_window) so pywebview's
+    JS API introspector never traverses the WinForms BrowserForm COM tree.
+    """
 
     def __init__(self) -> None:
-        self.window: Any = None
+        self._window: Any = None
 
     def pick_files(self) -> list[str]:
-        if self.window is None:
+        if self._window is None:
             return []
         import webview  # type: ignore[import-untyped]
 
         dialog_type = webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG
-        result = self.window.create_file_dialog(dialog_type, allow_multiple=True)
+        result = self._window.create_file_dialog(dialog_type, allow_multiple=True)
         return list(result) if result else []
 
     def pick_folder(self) -> str:
-        if self.window is None:
+        if self._window is None:
             return ""
         import webview  # type: ignore[import-untyped]
 
         dialog_type = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
-        result = self.window.create_file_dialog(dialog_type)
+        result = self._window.create_file_dialog(dialog_type)
         if result and len(result) > 0:
             return str(result[0])
         return ""
@@ -146,7 +180,14 @@ class DesktopJsApi:
 def _start_uvicorn_thread(app: Any, port: int) -> tuple[Any, threading.Thread]:
     import uvicorn
 
-    config = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="warning", access_log=False)
+    config = uvicorn.Config(
+        app,
+        host="0.0.0.0",
+        port=port,
+        log_level="warning",
+        access_log=False,
+        log_config=None,
+    )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, name="ClipBeamServer", daemon=True)
     thread.start()
@@ -158,15 +199,17 @@ def _start_uvicorn_thread(app: Any, port: int) -> tuple[Any, threading.Thread]:
 
 def run_desktop(port_override: int | None = None) -> int:
     """Launch ClipBeam desktop window with system tray and local encrypted server."""
+    _ensure_std_streams()
+    data_dir = get_app_data_dir()
+
     guard = SingleInstanceGuard()
     if not guard.acquire():
-        focus_existing_window("ClipBeam")
+        _signal_existing_instance(data_dir)
         return 0
 
     import pystray  # type: ignore[import-untyped]
     import webview  # type: ignore[import-untyped]
 
-    data_dir = get_app_data_dir()
     store = SettingsStore(data_dir)
     settings = store.load()
     port = port_override if port_override is not None else find_available_port(settings.port)
@@ -178,6 +221,16 @@ def run_desktop(port_override: int | None = None) -> int:
     quitting = {"value": False}
     notified_tray = {"value": False}
     window_holder: dict[str, Any] = {"win": None}
+    runtime_path = data_dir / "runtime.json"
+
+    def show_window(_icon=None, _item=None) -> None:
+        win = window_holder.get("win")
+        if win is not None:
+            try:
+                win.show()
+                focus_existing_window("ClipBeam")
+            except Exception:
+                pass
 
     def on_pause_changed(_paused: bool) -> None:
         icon = tray_icon_holder.get("icon")
@@ -191,32 +244,35 @@ def run_desktop(port_override: int | None = None) -> int:
         data_dir=data_dir,
         port=port,
         on_pause_changed=on_pause_changed,
+        on_focus_window=show_window,
     )
     app = create_app(state)
     server, _server_thread = _start_uvicorn_thread(app, port)
     state.clipboard.start()
 
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        runtime_path.write_text(
+            json.dumps({"port": port, "token": state.desktop_token}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
     js_api = DesktopJsApi()
     url = f"http://127.0.0.1:{port}/desktop?t={state.desktop_token}"
+    bg_color = "#161513" if state.settings.theme == "dark" else "#F7F5F0"
     window = webview.create_window(
         "ClipBeam",
         url,
         width=460,
         height=680,
         min_size=(400, 560),
+        background_color=bg_color,
         js_api=js_api,
     )
-    js_api.window = window
+    js_api._window = window
     window_holder["win"] = window
-
-    def show_window(_icon=None, _item=None) -> None:
-        win = window_holder.get("win")
-        if win is not None:
-            try:
-                win.show()
-                focus_existing_window("ClipBeam")
-            except Exception:
-                pass
 
     def toggle_pause(_icon=None, _item=None) -> None:
         paused = state.clipboard.set_paused(not state.clipboard.paused)
@@ -243,9 +299,9 @@ def run_desktop(port_override: int | None = None) -> int:
             except Exception:
                 pass
 
-    def on_closing() -> bool:
+    def _hide_to_tray() -> None:
         if quitting["value"]:
-            return True
+            return
         try:
             window.hide()
             icon = tray_icon_holder.get("icon")
@@ -254,6 +310,14 @@ def run_desktop(port_override: int | None = None) -> int:
                 icon.notify("ClipBeam arka planda çalışmaya devam ediyor.", "ClipBeam")
         except Exception:
             pass
+
+    def on_closing() -> bool:
+        if quitting["value"]:
+            return True
+        # Defer hide/notify outside WinForms FormClosing handler so UI never stalls
+        t = threading.Timer(0.02, _hide_to_tray)
+        t.daemon = True
+        t.start()
         return False
 
     window.events.closing += on_closing
@@ -277,6 +341,10 @@ def run_desktop(port_override: int | None = None) -> int:
     finally:
         quitting["value"] = True
         try:
+            runtime_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
             tray_icon.stop()
         except Exception:
             pass
@@ -290,6 +358,7 @@ def run_headless(port_override: int | None = None) -> int:
     """Run ClipBeam HTTP/WS server without a GUI window (for diagnostics)."""
     import uvicorn
 
+    _ensure_std_streams()
     data_dir = get_app_data_dir()
     settings = SettingsStore(data_dir).load()
     port = port_override if port_override is not None else find_available_port(settings.port)
@@ -297,7 +366,7 @@ def run_headless(port_override: int | None = None) -> int:
     app = create_app(state)
     state.clipboard.start()
     try:
-        uvicorn.run(app, host="0.0.0.0", port=port, log_level="info")
+        uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning", log_config=None)
     finally:
         state.shutdown_cleanup()
     return 0

@@ -21,7 +21,10 @@
   function randomBytes(length) {
     const out = new Uint8Array(length);
     if (typeof globalThis !== "undefined" && globalThis.crypto && globalThis.crypto.getRandomValues) {
-      globalThis.crypto.getRandomValues(out);
+      for (let off = 0; off < length; off += 65536) {
+        const take = Math.min(65536, length - off);
+        globalThis.crypto.getRandomValues(out.subarray(off, off + take));
+      }
       return out;
     }
     if (typeof require === "function") {
@@ -333,46 +336,171 @@
     return out;
   }
 
-  const POLY_P = (1n << 130n) - 5n;
-  const POLY_R_CLAMP = 0x0ffffffc0ffffffc0ffffffc0fffffffn;
-
-  function bytesToBigIntLE(bytes, off, len) {
-    let val = 0n;
-    for (let i = len - 1; i >= 0; i--) {
-      val = (val << 8n) | BigInt(bytes[off + i]);
-    }
-    return val;
-  }
-
+  // Fast 10x13-bit limb Poly1305 (exact IEEE-754 integer math, zero BigInt allocations)
   function poly1305Mac(oneTimeKey32, aad, ciphertext) {
-    const r = bytesToBigIntLE(oneTimeKey32, 0, 16) & POLY_R_CLAMP;
-    const s = bytesToBigIntLE(oneTimeKey32, 16, 16);
-    let acc = 0n;
+    const k = new Uint8Array(16);
+    k.set(oneTimeKey32.subarray(0, 16));
+    k[3] &= 15;
+    k[7] &= 15;
+    k[11] &= 15;
+    k[15] &= 15;
+    k[4] &= 252;
+    k[8] &= 252;
+    k[12] &= 252;
 
-    function processData(buf) {
-      for (let off = 0; off < buf.length; off += 16) {
-        const take = Math.min(16, buf.length - off);
-        const block = bytesToBigIntLE(buf, off, take) | (1n << 128n);
-        acc = ((acc + block) * r) % POLY_P;
+    const r = new Int32Array(10);
+    // Split 16 bytes (128 bits) into 10 x 13-bit limbs
+    let bitBuf = 0;
+    let bitCount = 0;
+    let limbIdx = 0;
+    for (let i = 0; i < 16; i++) {
+      bitBuf |= k[i] << bitCount;
+      bitCount += 8;
+      while (bitCount >= 13 && limbIdx < 10) {
+        r[limbIdx++] = bitBuf & 0x1fff;
+        bitBuf >>>= 13;
+        bitCount -= 13;
+      }
+    }
+    if (limbIdx < 10) r[limbIdx] = bitBuf & 0x1fff;
+
+    const r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3], r4 = r[4];
+    const r5 = r[5], r6 = r[6], r7 = r[7], r8 = r[8], r9 = r[9];
+    const s1 = r1 * 5, s2 = r2 * 5, s3 = r3 * 5, s4 = r4 * 5, s5 = r5 * 5;
+    const s6 = r6 * 5, s7 = r7 * 5, s8 = r8 * 5, s9 = r[9] * 5;
+
+    let h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
+    let h5 = 0, h6 = 0, h7 = 0, h8 = 0, h9 = 0;
+    const blockBytes = new Uint8Array(16);
+
+    function feed16(src, off, len) {
+      if (len === 16) {
+        for (let i = 0; i < 16; i++) blockBytes[i] = src[off + i];
+      } else {
+        blockBytes.fill(0);
+        for (let i = 0; i < len; i++) blockBytes[i] = src[off + i];
+      }
+
+      // Unpack 16 bytes into 10 x 13-bit limbs and add hibit (1 << 128 => limb 9 += 1 << 11 = 2048)
+      const b0 = blockBytes[0], b1 = blockBytes[1], b2 = blockBytes[2], b3 = blockBytes[3];
+      const b4 = blockBytes[4], b5 = blockBytes[5], b6 = blockBytes[6], b7 = blockBytes[7];
+      const b8 = blockBytes[8], b9 = blockBytes[9], b10 = blockBytes[10], b11 = blockBytes[11];
+      const b12 = blockBytes[12], b13 = blockBytes[13], b14 = blockBytes[14], b15 = blockBytes[15];
+
+      h0 += b0 | ((b1 & 0x1f) << 8);
+      h1 += (b1 >>> 5) | (b2 << 3) | ((b3 & 0x03) << 11);
+      h2 += (b3 >>> 2) | ((b4 & 0x7f) << 6);
+      h3 += (b4 >>> 7) | (b5 << 1) | ((b6 & 0x0f) << 9);
+      h4 += (b6 >>> 4) | (b7 << 4) | ((b8 & 0x01) << 12);
+      h5 += (b8 >>> 1) | ((b9 & 0x3f) << 7);
+      h6 += (b9 >>> 6) | (b10 << 2) | ((b11 & 0x07) << 10);
+      h7 += (b11 >>> 3) | (b12 << 5);
+      h8 += b13 | ((b14 & 0x1f) << 8);
+      h9 += (b14 >>> 5) | (b15 << 3) | 2048;
+
+      const d0 = h0*r0 + h1*s9 + h2*s8 + h3*s7 + h4*s6 + h5*s5 + h6*s4 + h7*s3 + h8*s2 + h9*s1;
+      const d1 = h0*r1 + h1*r0 + h2*s9 + h3*s8 + h4*s7 + h5*s6 + h6*s5 + h7*s4 + h8*s3 + h9*s2;
+      const d2 = h0*r2 + h1*r1 + h2*r0 + h3*s9 + h4*s8 + h5*s7 + h6*s6 + h7*s5 + h8*s4 + h9*s3;
+      const d3 = h0*r3 + h1*r2 + h2*r1 + h3*r0 + h4*s9 + h5*s8 + h6*s7 + h7*s6 + h8*s5 + h9*s4;
+      const d4 = h0*r4 + h1*r3 + h2*r2 + h3*r1 + h4*r0 + h5*s9 + h6*s8 + h7*s7 + h8*s6 + h9*s5;
+      const d5 = h0*r5 + h1*r4 + h2*r3 + h3*r2 + h4*r1 + h5*r0 + h6*s9 + h7*s8 + h8*s7 + h9*s6;
+      const d6 = h0*r6 + h1*r5 + h2*r4 + h3*r3 + h4*r2 + h5*r1 + h6*r0 + h7*s9 + h8*s8 + h9*s7;
+      const d7 = h0*r7 + h1*r6 + h2*r5 + h3*r4 + h4*r3 + h5*r2 + h6*r1 + h7*r0 + h8*s9 + h9*s8;
+      const d8 = h0*r8 + h1*r7 + h2*r6 + h3*r5 + h4*r4 + h5*r3 + h6*r2 + h7*r1 + h8*r0 + h9*s9;
+      const d9 = h0*r9 + h1*r8 + h2*r7 + h3*r6 + h4*r5 + h5*r4 + h6*r3 + h7*r2 + h8*r1 + h9*r0;
+
+      let c;
+      c = Math.floor(d0 / 8192); h0 = d0 - c * 8192;
+      let t1 = d1 + c; c = Math.floor(t1 / 8192); h1 = t1 - c * 8192;
+      let t2 = d2 + c; c = Math.floor(t2 / 8192); h2 = t2 - c * 8192;
+      let t3 = d3 + c; c = Math.floor(t3 / 8192); h3 = t3 - c * 8192;
+      let t4 = d4 + c; c = Math.floor(t4 / 8192); h4 = t4 - c * 8192;
+      let t5 = d5 + c; c = Math.floor(t5 / 8192); h5 = t5 - c * 8192;
+      let t6 = d6 + c; c = Math.floor(t6 / 8192); h6 = t6 - c * 8192;
+      let t7 = d7 + c; c = Math.floor(t7 / 8192); h7 = t7 - c * 8192;
+      let t8 = d8 + c; c = Math.floor(t8 / 8192); h8 = t8 - c * 8192;
+      let t9 = d9 + c; c = Math.floor(t9 / 8192); h9 = t9 - c * 8192;
+      h0 += c * 5;
+      c = h0 >>> 13; h0 &= 0x1fff;
+      h1 += c;
+    }
+
+    for (let off = 0; off < aad.length; off += 16) {
+      feed16(aad, off, Math.min(16, aad.length - off));
+    }
+    for (let off = 0; off < ciphertext.length; off += 16) {
+      feed16(ciphertext, off, Math.min(16, ciphertext.length - off));
+    }
+
+    const lenBlock = new Uint8Array(16);
+    const ldv = new DataView(lenBlock.buffer);
+    ldv.setUint32(0, aad.length >>> 0, true);
+    ldv.setUint32(4, Math.floor(aad.length / 0x100000000) >>> 0, true);
+    ldv.setUint32(8, ciphertext.length >>> 0, true);
+    ldv.setUint32(12, Math.floor(ciphertext.length / 0x100000000) >>> 0, true);
+    feed16(lenBlock, 0, 16);
+
+    // Full carry propagation before final mod (2^130 - 5) reduction
+    let c;
+    c = h1 >>> 13; h1 &= 0x1fff; h2 += c;
+    c = h2 >>> 13; h2 &= 0x1fff; h3 += c;
+    c = h3 >>> 13; h3 &= 0x1fff; h4 += c;
+    c = h4 >>> 13; h4 &= 0x1fff; h5 += c;
+    c = h5 >>> 13; h5 &= 0x1fff; h6 += c;
+    c = h6 >>> 13; h6 &= 0x1fff; h7 += c;
+    c = h7 >>> 13; h7 &= 0x1fff; h8 += c;
+    c = h8 >>> 13; h8 &= 0x1fff; h9 += c;
+    c = h9 >>> 13; h9 &= 0x1fff; h0 += c * 5;
+    c = h0 >>> 13; h0 &= 0x1fff; h1 += c;
+
+    // Compute g = h + 5 - 2^130
+    let g0 = h0 + 5; c = g0 >>> 13; g0 &= 0x1fff;
+    let g1 = h1 + c; c = g1 >>> 13; g1 &= 0x1fff;
+    let g2 = h2 + c; c = g2 >>> 13; g2 &= 0x1fff;
+    let g3 = h3 + c; c = g3 >>> 13; g3 &= 0x1fff;
+    let g4 = h4 + c; c = g4 >>> 13; g4 &= 0x1fff;
+    let g5 = h5 + c; c = g5 >>> 13; g5 &= 0x1fff;
+    let g6 = h6 + c; c = g6 >>> 13; g6 &= 0x1fff;
+    let g7 = h7 + c; c = g7 >>> 13; g7 &= 0x1fff;
+    let g8 = h8 + c; c = g8 >>> 13; g8 &= 0x1fff;
+    let g9 = h9 + c - 8192;
+
+    // Select g if g9 >= 0, else h
+    const mask = (g9 >>> 31) - 1; // 0xffffffff if g9 >= 0, else 0
+    const nmask = ~mask;
+    h0 = (h0 & nmask) | (g0 & mask);
+    h1 = (h1 & nmask) | (g1 & mask);
+    h2 = (h2 & nmask) | (g2 & mask);
+    h3 = (h3 & nmask) | (g3 & mask);
+    h4 = (h4 & nmask) | (g4 & mask);
+    h5 = (h5 & nmask) | (g5 & mask);
+    h6 = (h6 & nmask) | (g6 & mask);
+    h7 = (h7 & nmask) | (g7 & mask);
+    h8 = (h8 & nmask) | (g8 & mask);
+    h9 = (h9 & nmask) | (g9 & mask);
+
+    // Pack 10 x 13-bit limbs into 16 bytes + oneTimeKey32[16..31] mod 2^128
+    const limbs = [h0, h1, h2, h3, h4, h5, h6, h7, h8, h9];
+    const hBytes = new Uint8Array(16);
+    let accBits = 0;
+    let accCount = 0;
+    let outIdx = 0;
+    for (let i = 0; i < 10 && outIdx < 16; i++) {
+      accBits |= limbs[i] << accCount;
+      accCount += 13;
+      while (accCount >= 8 && outIdx < 16) {
+        hBytes[outIdx++] = accBits & 0xff;
+        accBits >>>= 8;
+        accCount -= 8;
       }
     }
 
-    processData(aad);
-    processData(ciphertext);
-
-    const lenBlock = new Uint8Array(16);
-    const dv = new DataView(lenBlock.buffer);
-    dv.setBigUint64(0, BigInt(aad.length), true);
-    dv.setBigUint64(8, BigInt(ciphertext.length), true);
-    const lenNum = bytesToBigIntLE(lenBlock, 0, 16) | (1n << 128n);
-    acc = ((acc + lenNum) * r) % POLY_P;
-
-    const tagNum = (acc + s) & ((1n << 128n) - 1n);
     const tag = new Uint8Array(16);
-    let tmp = tagNum;
+    let carry = 0;
     for (let i = 0; i < 16; i++) {
-      tag[i] = Number(tmp & 0xffn);
-      tmp >>= 8n;
+      const sum = hBytes[i] + oneTimeKey32[16 + i] + carry;
+      tag[i] = sum & 0xff;
+      carry = sum >>> 8;
     }
     return tag;
   }

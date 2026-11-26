@@ -57,6 +57,7 @@ def test_web_routes_zero_cdn_palette_and_js_syntax(tmp_path):
     assert "#F7F5F0" in css
     assert "#1C1B19" in css
     assert "#245C46" in css
+    assert '[data-theme="dark"]' in css
     assert '[data-contrast="high"]' in css
 
     for js_file in ("crypto.js", "desktop.js", "mobile.js"):
