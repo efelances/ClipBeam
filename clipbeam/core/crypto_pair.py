@@ -242,9 +242,16 @@ class PairingManager:
                 self._pairing = None
             return self._pairing
 
-    def build_qr_url(self, lan_ip: str, port: int, session: PairingSession) -> str:
+    def build_qr_url(
+        self,
+        lan_ip: str,
+        port: int,
+        session: PairingSession,
+        scheme: str = "http",
+    ) -> str:
         """Build pairing URL where qr_secret stays in the URL fragment (#)."""
-        return f"http://{lan_ip}:{port}/m#p={session.pair_id}&k={b64url_encode(session.qr_secret)}"
+        proto = "https" if scheme == "https" else "http"
+        return f"{proto}://{lan_ip}:{port}/m#p={session.pair_id}&k={b64url_encode(session.qr_secret)}"
 
     def issue_challenge(self, pair_id: str, client_ip: str) -> tuple[str, bytes]:
         """Issue a single-use 32-byte server challenge nonce for pair_id."""

@@ -44,6 +44,7 @@
             <div id="pinDisplay" class="pin-display">------</div>
             <div id="expiryText" class="hint"></div>
             <div id="urlText" class="hint" style="word-break:break-all;font-size:11px"></div>
+            <div id="tlsBadge" class="alert-banner hidden" style="margin-top:4px;font-size:11px;font-family:monospace"></div>
           </div>
         </div>
         <div class="hint" style="margin-top:8px" data-i18n="firewall_hint"></div>
@@ -185,6 +186,15 @@
           <input id="rememberCheck" type="checkbox">
           <span data-i18n="remember_label"></span>
         </label>
+        <label class="row" style="justify-content:flex-start;cursor:pointer">
+          <input id="httpsModeCheck" type="checkbox">
+          <span data-i18n="https_mode_label"></span>
+        </label>
+        <div id="tlsSettingsBox" class="field hidden">
+          <label data-i18n="https_fingerprint_label"></label>
+          <div id="tlsFingerprintText" class="hint" style="font-family:monospace;word-break:break-all"></div>
+          <button id="regenTlsBtn" class="btn btn-sm" type="button" data-i18n="regen_tls_btn" style="align-self:flex-start"></button>
+        </div>
         <button id="panicWipeBtn" class="btn btn-danger" type="button" data-i18n="panic_wipe_btn"></button>
         <div class="field">
           <label data-i18n="audit_log_title"></label>

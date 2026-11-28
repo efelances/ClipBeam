@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw
 
 from clipbeam.core.config import AppSettings, SettingsStore, get_app_data_dir
 from clipbeam.core.network import find_available_port
+from clipbeam.core.tls_cert import TlsCertificateInfo
 from clipbeam.desktop.windows_integration import GlobalHotkeyManager
 from clipbeam.server.app import ClipBeamState, create_app
 
@@ -220,6 +221,85 @@ def _start_uvicorn_thread(app: Any, port: int) -> tuple[Any, threading.Thread]:
     return server, thread
 
 
+class TlsListenerController:
+    """Manages an optional secondary HTTPS Uvicorn listener for Cafe Mode."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._server: Any = None
+        self._thread: threading.Thread | None = None
+        self._port: int = 0
+        self._fingerprint: str = ""
+
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._server is not None and self._thread is not None and self._thread.is_alive()
+
+    @property
+    def port(self) -> int:
+        with self._lock:
+            return self._port
+
+    @property
+    def fingerprint(self) -> str:
+        with self._lock:
+            return self._fingerprint
+
+    def start(
+        self,
+        app: Any,
+        preferred_port: int,
+        cert_info: TlsCertificateInfo,
+        exclude_port: int = 0,
+    ) -> int:
+        import uvicorn
+
+        self.stop()
+        candidate = preferred_port + 1 if (exclude_port and preferred_port == exclude_port) else preferred_port
+        tls_port = find_available_port(candidate)
+        if exclude_port and tls_port == exclude_port:
+            tls_port = find_available_port(0)
+
+        config = uvicorn.Config(
+            app,
+            host="0.0.0.0",
+            port=tls_port,
+            ssl_certfile=str(cert_info.cert_path),
+            ssl_keyfile=str(cert_info.key_path),
+            log_level="warning",
+            access_log=False,
+            log_config=None,
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, name="ClipBeamHttpsServer", daemon=True)
+        thread.start()
+        deadline = time.time() + 5.0
+        while not server.started and time.time() < deadline:
+            if not thread.is_alive():
+                break
+            time.sleep(0.05)
+        with self._lock:
+            self._server = server
+            self._thread = thread
+            self._port = tls_port
+            self._fingerprint = cert_info.fingerprint_sha256
+        return tls_port
+
+    def stop(self) -> None:
+        with self._lock:
+            server = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
+            self._port = 0
+            self._fingerprint = ""
+        if server is not None:
+            server.should_exit = True
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+
+
 def run_desktop(
     port_override: int | None = None,
     minimized: bool = False,
@@ -252,6 +332,8 @@ def run_desktop(
     notified_tray = {"value": False}
     window_holder: dict[str, Any] = {"win": None}
     hotkey_holder: dict[str, GlobalHotkeyManager | None] = {"mgr": None}
+    app_holder: dict[str, Any] = {"app": None}
+    tls_ctrl = TlsListenerController()
     runtime_path = data_dir / "runtime.json"
 
     def show_window(_icon=None, _item=None) -> None:
@@ -273,14 +355,41 @@ def run_desktop(
 
     app_cmd, app_icon = _resolve_app_command(data_dir)
 
+    def sync_tls_listener(force_regen: bool = False) -> None:
+        if state.settings.https_mode:
+            cert_info = state.ensure_tls_certificate(force_regenerate=force_regen)
+            if (
+                not tls_ctrl.running
+                or force_regen
+                or tls_ctrl.fingerprint != cert_info.fingerprint_sha256
+            ):
+                app_obj = app_holder.get("app")
+                if app_obj is not None:
+                    actual_port = tls_ctrl.start(
+                        app_obj,
+                        state.settings.https_port,
+                        cert_info,
+                        exclude_port=port,
+                    )
+                    state.set_https_runtime(True, actual_port, cert_info)
+                    return
+            state.set_https_runtime(
+                True,
+                tls_ctrl.port or state.settings.https_port,
+                cert_info,
+            )
+        else:
+            tls_ctrl.stop()
+            state.set_https_runtime(False, state.settings.https_port, state.tls_cert)
+
     def on_settings_updated(updated: AppSettings) -> None:
         mgr = hotkey_holder.get("mgr")
-        if mgr is None:
-            return
-        if updated.global_hotkeys:
-            mgr.start()
-        else:
-            mgr.stop()
+        if mgr is not None:
+            if updated.global_hotkeys:
+                mgr.start()
+            else:
+                mgr.stop()
+        sync_tls_listener(force_regen=False)
 
     def on_tray_notify(title: str, message: str) -> None:
         def _send() -> None:
@@ -302,11 +411,14 @@ def run_desktop(
         on_focus_window=show_window,
         on_settings_updated=on_settings_updated,
         on_tray_notify=on_tray_notify,
+        on_regenerate_tls=lambda: sync_tls_listener(force_regen=True),
         app_command=app_cmd,
         app_icon_path=app_icon,
     )
     app = create_app(state)
+    app_holder["app"] = app
     server, _server_thread = _start_uvicorn_thread(app, port)
+    sync_tls_listener(force_regen=False)
     state.clipboard.start()
 
     try:
@@ -430,6 +542,7 @@ def run_desktop(
             tray_icon.stop()
         except Exception:
             pass
+        tls_ctrl.stop()
         server.should_exit = True
         state.shutdown_cleanup()
         guard.release()

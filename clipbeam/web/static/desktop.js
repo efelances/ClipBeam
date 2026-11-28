@@ -178,6 +178,7 @@
       $("qrBox").textContent = "";
       $("pinDisplay").textContent = "------";
       $("urlText").textContent = "";
+      if ($("tlsBadge")) $("tlsBadge").classList.add("hidden");
       return;
     }
 
@@ -204,6 +205,23 @@
     }
     $("pinDisplay").textContent = qr.pin || "------";
     $("urlText").textContent = (qr.url || "").split("#")[0];
+    const tlsBadge = $("tlsBadge");
+    if (tlsBadge) {
+      if (qr.https && qr.tls_fingerprint) {
+        tlsBadge.textContent =
+          t("https_badge_title") +
+          " · " +
+          t("https_fingerprint_label") +
+          ": " +
+          qr.tls_fingerprint +
+          " — " +
+          t("https_phone_hint");
+        tlsBadge.classList.remove("hidden");
+      } else {
+        tlsBadge.textContent = "";
+        tlsBadge.classList.add("hidden");
+      }
+    }
     updateExpiryCountdown();
 
     const ifaces = (stateData && stateData.interfaces) || [];
@@ -457,6 +475,20 @@
     } catch (_e) {}
   }
 
+  function renderTlsSettings() {
+    const box = $("tlsSettingsBox");
+    const txt = $("tlsFingerprintText");
+    if (!box || !txt) return;
+    const tls = stateData && stateData.tls;
+    if (tls && (tls.enabled || tls.fingerprint)) {
+      txt.textContent = tls.fingerprint || tls.short_fingerprint || "";
+      box.classList.remove("hidden");
+    } else {
+      txt.textContent = "";
+      box.classList.add("hidden");
+    }
+  }
+
   function populateSettingsModal() {
     const s = stateData.settings;
     $("historyLimitInput").value = s.clipboard_history_limit;
@@ -475,10 +507,12 @@
     $("autoClearSelect").value = String(s.auto_clear_minutes || 0);
     $("pairingGateCheck").checked = !!s.pairing_on_demand;
     $("rememberCheck").checked = !!s.remember_devices;
+    $("httpsModeCheck").checked = !!s.https_mode;
     $("useMdnsCheck").checked = !!s.use_mdns_url;
     $("hotkeysCheck").checked = !!s.global_hotkeys;
     $("trayNotificationsCheck").checked = s.tray_notifications !== false;
     $("settingsStatus").textContent = "";
+    renderTlsSettings();
     renderDevices();
     renderAuditLog();
     refreshSystemData();
@@ -540,10 +574,12 @@
           if (msg.settings) stateData.settings = msg.settings;
           if (msg.lan_ip) stateData.lan_ip = msg.lan_ip;
           if (msg.qr) stateData.qr = msg.qr;
+          if (msg.tls) stateData.tls = msg.tls;
           if (msg.devices) stateData.devices = msg.devices;
           applyTheme(stateData.settings.theme);
           applyContrast(stateData.settings.high_contrast);
           renderQr();
+          renderTlsSettings();
           renderDropSub();
           renderDevices();
         } else if (msg.type === "show_qr") {
@@ -740,6 +776,15 @@
       $("settingsStatus").textContent = t("panic_wiped");
     });
 
+    $("regenTlsBtn").addEventListener("click", async () => {
+      const resTls = await apiFetch("/api/desktop/tls/regenerate", { method: "POST" });
+      if (resTls.tls) stateData.tls = resTls.tls;
+      if (resTls.qr) stateData.qr = resTls.qr;
+      renderTlsSettings();
+      renderQr();
+      $("settingsStatus").textContent = t("tls_regenerated");
+    });
+
     $("revokeAllBtn").addEventListener("click", async () => {
       await apiFetch("/api/desktop/devices/revoke-all", { method: "POST" });
       stateData.devices = [];
@@ -781,6 +826,7 @@
         auto_clear_minutes: Number($("autoClearSelect").value),
         pairing_on_demand: $("pairingGateCheck").checked,
         remember_devices: $("rememberCheck").checked,
+        https_mode: $("httpsModeCheck").checked,
         use_mdns_url: $("useMdnsCheck").checked,
         global_hotkeys: $("hotkeysCheck").checked,
         tray_notifications: $("trayNotificationsCheck").checked,
@@ -792,7 +838,9 @@
       });
       stateData.settings = resSave.settings;
       stateData.qr = resSave.qr;
+      if (resSave.tls) stateData.tls = resSave.tls;
       $("settingsStatus").textContent = t("settings_saved");
+      renderTlsSettings();
       renderQr();
       renderDropSub();
     });

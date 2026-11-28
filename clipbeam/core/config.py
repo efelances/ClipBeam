@@ -74,6 +74,8 @@ class AppSettings(BaseModel):
     global_hotkeys: bool = True
     tray_notifications: bool = True
     auto_zip_multi_files: bool = True
+    https_mode: bool = False
+    https_port: int = Field(default=47832, ge=1024, le=65535)
 
 
 class SettingsStore:

@@ -25,7 +25,7 @@ from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -61,6 +61,7 @@ from clipbeam.core.network import (
     pick_lan_ip,
 )
 from clipbeam.core.security import SecurityAuditLog
+from clipbeam.core.tls_cert import TlsCertificateInfo, ensure_local_tls_cert
 from clipbeam.desktop.windows_integration import (
     is_context_menu_enabled,
     is_startup_enabled,
@@ -154,6 +155,7 @@ class SettingsPatchRequest(BaseModel):
     global_hotkeys: bool | None = None
     tray_notifications: bool | None = None
     auto_zip_multi_files: bool | None = None
+    https_mode: bool | None = None
 
 
 def _resolve_tray_lang(lang_setting: str) -> str:
@@ -227,6 +229,7 @@ class ClipBeamState:
         on_settings_updated: Callable[[AppSettings], None] | None = None,
         on_tray_notify: Callable[[str, str], None] | None = None,
         on_region_snip: Callable[[], bool] | None = None,
+        on_regenerate_tls: Callable[[], None] | None = None,
         app_command: str | None = None,
         app_icon_path: str | None = None,
     ) -> None:
@@ -262,8 +265,12 @@ class ClipBeamState:
         self.on_settings_updated = on_settings_updated
         self.on_tray_notify = on_tray_notify
         self.on_region_snip = on_region_snip
+        self.on_regenerate_tls = on_regenerate_tls
         self.app_command = app_command or f'"{sys.executable}"'
         self.app_icon_path = app_icon_path or ""
+        self.https_active: bool = False
+        self.https_port: int = self.settings.https_port
+        self.tls_cert: TlsCertificateInfo | None = None
 
         self._state_lock = threading.RLock()
         self._tx_counter = 0
@@ -288,7 +295,41 @@ class ClipBeamState:
             hosts.add(iface.ip.lower())
         return hosts
 
+    def ensure_tls_certificate(self, force_regenerate: bool = False) -> TlsCertificateInfo:
+        """Create or reuse local ECDSA P-256 certificate covering current LAN IPs and .local host."""
+        lan_ips = [self.lan_ip] + [iface.ip for iface in list_lan_interfaces()]
+        info = ensure_local_tls_cert(
+            self.data_dir,
+            lan_ips=lan_ips,
+            mdns_host=get_mdns_hostname(),
+            force_regenerate=force_regenerate,
+        )
+        self.tls_cert = info
+        if info.created:
+            self.audit_log.record("TLS_CERT_GENERATED", detail=info.short_fingerprint)
+        return info
+
+    def set_https_runtime(self, active: bool, port: int, cert_info: TlsCertificateInfo | None) -> None:
+        """Update active local HTTPS listener status."""
+        self.https_active = bool(active)
+        self.https_port = int(port)
+        if cert_info is not None:
+            self.tls_cert = cert_info
+
+    def tls_status(self) -> dict[str, Any]:
+        """Return safe TLS Cafe Mode status and SHA-256 fingerprint for desktop UI."""
+        cert = self.tls_cert
+        return {
+            "enabled": bool(self.settings.https_mode),
+            "active": bool(self.https_active),
+            "port": int(self.https_port if self.https_active else self.settings.https_port),
+            "fingerprint": cert.fingerprint_sha256 if cert else "",
+            "short_fingerprint": cert.short_fingerprint if cert else "",
+            "not_after": cert.not_after if cert else None,
+        }
+
     def current_qr_info(self) -> dict[str, Any]:
+        fp = self.tls_cert.short_fingerprint if (self.https_active and self.tls_cert) else ""
         session = self.pairing.get_active_pairing()
         if session is None:
             return {
@@ -298,9 +339,13 @@ class ClipBeamState:
                 "expires_at": None,
                 "url": None,
                 "svg": None,
+                "https": self.https_active,
+                "tls_fingerprint": fp,
             }
         host = get_mdns_hostname() if self.settings.use_mdns_url else self.lan_ip
-        url = self.pairing.build_qr_url(host, self.port, session)
+        scheme = "https" if self.https_active else "http"
+        port = self.https_port if self.https_active else self.port
+        url = self.pairing.build_qr_url(host, port, session, scheme=scheme)
         return {
             "active": True,
             "pair_id": session.pair_id,
@@ -308,6 +353,8 @@ class ClipBeamState:
             "expires_at": session.expires_at,
             "url": url,
             "svg": generate_qr_svg(url),
+            "https": self.https_active,
+            "tls_fingerprint": fp,
         }
 
     def capture_and_stage_screenshot(self) -> ClipboardItem:
@@ -441,6 +488,7 @@ def create_app(state: ClipBeamState) -> FastAPI:
     @app.middleware("http")
     async def security_headers_and_host_guard(request: Request, call_next):
         raw_host = (request.headers.get("host") or "").strip().lower()
+        host_only = state.lan_ip.lower()
         if raw_host:
             # Handle IPv6 bracketed host or host:port
             if raw_host.startswith("["):
@@ -450,6 +498,15 @@ def create_app(state: ClipBeamState) -> FastAPI:
             if host_only not in state.allowed_http_hosts():
                 state.audit_log.record("HOST_REJECTED", ip=_client_host(request), detail=host_only)
                 return JSONResponse(status_code=403, content={"code": "FORBIDDEN_HOST"})
+
+        if state.https_active and request.url.scheme == "http" and _client_host(request) not in LOOPBACK_HOSTS:
+            if request.method == "GET" and request.url.path in ("/", "/m"):
+                return RedirectResponse(url=f"https://{host_only}:{state.https_port}/m", status_code=307)
+            state.audit_log.record("HTTP_BLOCKED_CAFE_MODE", ip=_client_host(request), detail=request.url.path)
+            return JSONResponse(
+                status_code=426,
+                content={"code": "HTTPS_REQUIRED", "https_port": state.https_port},
+            )
 
         if request.url.path.startswith("/api/pair/"):
             raw_len = request.headers.get("content-length")
@@ -866,6 +923,10 @@ def create_app(state: ClipBeamState) -> FastAPI:
     @app.websocket("/ws")
     async def mobile_websocket(websocket: WebSocket):
         state.ws_hub.bind_loop(asyncio.get_running_loop())
+        ws_host = websocket.client.host if websocket.client else ""
+        if state.https_active and websocket.url.scheme == "ws" and ws_host not in LOOPBACK_HOSTS:
+            await websocket.close(code=4426)
+            return
         await websocket.accept()
         device: TrustedDevice | None = None
         try:
@@ -930,6 +991,7 @@ def create_app(state: ClipBeamState) -> FastAPI:
             "paused": state.clipboard.paused,
             "settings": state.settings.model_dump(),
             "qr": state.current_qr_info(),
+            "tls": state.tls_status(),
             "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids()),
             "items": [it.model_dump() for it in state.clipboard.history.list_for_desktop()],
             "audit_log": state.audit_log.list_events(),
@@ -980,19 +1042,28 @@ def create_app(state: ClipBeamState) -> FastAPI:
         state.pairing.set_remember_devices(updated.remember_devices)
         state.clipboard.history.set_maxlen(updated.clipboard_history_limit)
         state.clipboard.set_smart_secret_guard(updated.smart_secret_guard)
+        if patch.https_mode is not None:
+            state.audit_log.record("HTTPS_MODE_ON" if updated.https_mode else "HTTPS_MODE_OFF")
         if state.on_settings_updated is not None:
             try:
-                state.on_settings_updated(updated)
+                await asyncio.to_thread(state.on_settings_updated, updated)
             except Exception:
                 pass
+        elif updated.https_mode:
+            cert = state.ensure_tls_certificate()
+            state.set_https_runtime(True, updated.https_port, cert)
+        else:
+            state.set_https_runtime(False, updated.https_port, state.tls_cert)
 
         qr = state.current_qr_info()
+        tls = state.tls_status()
         await state.ws_hub.broadcast_desktop(
             {
                 "type": "settings_changed",
                 "settings": updated.model_dump(),
                 "lan_ip": state.lan_ip,
                 "qr": qr,
+                "tls": tls,
                 "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids()),
             }
         )
@@ -1007,7 +1078,7 @@ def create_app(state: ClipBeamState) -> FastAPI:
                 },
             }
         )
-        return {"settings": updated.model_dump(), "lan_ip": state.lan_ip, "qr": qr}
+        return {"settings": updated.model_dump(), "lan_ip": state.lan_ip, "qr": qr, "tls": tls}
 
     @app.post("/api/desktop/devices/{device_id}/revoke", dependencies=[Depends(require_desktop)])
     async def desktop_revoke_device(device_id: str):
@@ -1180,13 +1251,36 @@ def create_app(state: ClipBeamState) -> FastAPI:
 
     @app.get("/api/desktop/system", dependencies=[Depends(require_desktop)])
     async def desktop_system_status():
+        active_port = state.https_port if state.https_active else state.port
         return {
             "mdns_host": get_mdns_hostname(),
             "context_menu_enabled": is_context_menu_enabled(),
             "startup_enabled": is_startup_enabled(),
-            "firewall": check_windows_firewall_status(state.port),
+            "firewall": check_windows_firewall_status(active_port),
+            "tls": state.tls_status(),
             "audit_log": state.audit_log.list_events(),
         }
+
+    @app.post("/api/desktop/tls/regenerate", dependencies=[Depends(require_desktop)])
+    async def desktop_regenerate_tls():
+        if state.on_regenerate_tls is not None:
+            await asyncio.to_thread(state.on_regenerate_tls)
+        else:
+            state.ensure_tls_certificate(force_regenerate=True)
+        state.audit_log.record("TLS_CERT_REGENERATED", detail=state.tls_status().get("short_fingerprint", ""))
+        qr = state.current_qr_info()
+        tls = state.tls_status()
+        await state.ws_hub.broadcast_desktop(
+            {
+                "type": "settings_changed",
+                "settings": state.settings.model_dump(),
+                "lan_ip": state.lan_ip,
+                "qr": qr,
+                "tls": tls,
+                "devices": state.pairing.list_devices(state.ws_hub.connected_device_ids()),
+            }
+        )
+        return {"tls": tls, "qr": qr}
 
     @app.post("/api/desktop/system/integration", dependencies=[Depends(require_desktop)])
     async def desktop_system_integration(req: SystemIntegrationRequest):

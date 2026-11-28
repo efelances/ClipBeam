@@ -130,7 +130,13 @@
     "err_too_large": "File exceeds the configured size limit.",
     "err_empty_bundle": "Selected folder has no files.",
     "err_network": "Connection lost. Reconnecting...",
-    "err_generic": "Operation failed."
+    "err_generic": "Operation failed.",
+    "https_mode_label": "Cafe / Public Wi-Fi HTTPS Mode (TLS + fingerprint verify)",
+    "https_badge_title": "HTTPS Cafe Mode Active",
+    "https_fingerprint_label": "TLS SHA-256",
+    "https_phone_hint": "Accept once in phone browser after verifying this fingerprint.",
+    "regen_tls_btn": "Rotate TLS Certificate",
+    "tls_regenerated": "TLS certificate rotated"
   },
   "tr": {
     "app_name": "ClipBeam",
@@ -263,7 +269,13 @@
     "err_too_large": "Dosya belirlenen boyut sınırını aşıyor.",
     "err_empty_bundle": "Seçilen klasörde dosya yok.",
     "err_network": "Bağlantı koptu. Yeniden bağlanılıyor...",
-    "err_generic": "İşlem başarısız oldu."
+    "err_generic": "İşlem başarısız oldu.",
+    "https_mode_label": "Kafe / Ortak Wi-Fi HTTPS Modu (TLS + parmak izi doğrulama)",
+    "https_badge_title": "HTTPS Kafe Modu Açık",
+    "https_fingerprint_label": "TLS SHA-256",
+    "https_phone_hint": "Telefonda sertifika uyarısı çıkarsa bu parmak izini doğrulayıp tek seferlik devam et.",
+    "regen_tls_btn": "TLS Sertifikasını Yenile",
+    "tls_regenerated": "TLS sertifikası yenilendi"
   },
   "de": {
     "app_name": "ClipBeam",
@@ -396,7 +408,13 @@
     "err_too_large": "Datei überschreitet das Größenlimit.",
     "err_empty_bundle": "Der ausgewählte Ordner enthält keine Dateien.",
     "err_network": "Verbindung verloren. Verbinde neu...",
-    "err_generic": "Vorgang fehlgeschlagen."
+    "err_generic": "Vorgang fehlgeschlagen.",
+    "https_mode_label": "Café-/Gast-WLAN HTTPS-Modus (TLS + Fingerabdruck)",
+    "https_badge_title": "HTTPS Café-Modus aktiv",
+    "https_fingerprint_label": "TLS SHA-256",
+    "https_phone_hint": "Fingerabdruck im Handy-Browser prüfen und Warnung einmalig bestätigen.",
+    "regen_tls_btn": "TLS-Zertifikat erneuern",
+    "tls_regenerated": "TLS-Zertifikat erneuert"
   },
   "es": {
     "app_name": "ClipBeam",
@@ -529,6 +547,12 @@
     "err_too_large": "El archivo supera el límite de tamaño.",
     "err_empty_bundle": "La carpeta seleccionada no tiene archivos.",
     "err_network": "Conexión perdida. Reconectando...",
-    "err_generic": "Error en la operación."
+    "err_generic": "Error en la operación.",
+    "https_mode_label": "Modo HTTPS Café / Wi-Fi Público (TLS + huella)",
+    "https_badge_title": "Modo HTTPS Café activo",
+    "https_fingerprint_label": "TLS SHA-256",
+    "https_phone_hint": "Verifica esta huella en el navegador del teléfono y acepta una vez.",
+    "regen_tls_btn": "Renovar certificado TLS",
+    "tls_regenerated": "Certificado TLS renovado"
   }
 }

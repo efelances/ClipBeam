@@ -286,7 +286,8 @@
     }
     if (ws && ws.readyState === WebSocket.OPEN) {
       pill.classList.add("online");
-      txt.textContent = t("status_online") + " · " + session.pcName;
+      const tlsSuffix = window.location.protocol === "https:" ? " · TLS" : "";
+      txt.textContent = t("status_online") + " · " + session.pcName + tlsSuffix;
     } else if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
       pill.classList.remove("online");
       txt.textContent = t("status_paused_reconnect");

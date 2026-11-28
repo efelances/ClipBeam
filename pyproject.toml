@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clipbeam"
-version = "1.0.0"
+version = "1.1.0"
 description = "Encrypted local Wi-Fi clipboard, screenshot, and quick file bridge between PC and phone with zero cloud or accounts."
 license = { text = "MIT" }
 requires-python = ">=3.10"
